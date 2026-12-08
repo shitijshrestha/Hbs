@@ -567,6 +567,7 @@ class VideoDownloader:
         # Optional browser impersonation; requires yt-dlp's curl-cffi support.
         if self.impersonate:
             opts["impersonate"] = self.impersonate
+        is_hotstar = host.endswith(("hotstar.com", "jiohotstar.com"))
         if is_hotstar:
             opts["http_headers"].update({
                 "Referer": "https://www.hotstar.com/",
@@ -1005,7 +1006,8 @@ async def cmd_help(event):
         return
     await event.reply(
         "📖 **ALLU OTT Downloader Help**\n\n"
-        "Send one or more HTTP/HTTPS video links, then choose a quality.\n\n"
+        "Send one or more HTTP/HTTPS video links, then choose a quality.\n"
+        "Use `/batch PLAYLIST_URL` for authorized playlists (one-by-one, best available quality).\n\n"
         "Sources include Hotstar, YouTube, Instagram, Google Drive, Gofile, "
         "Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
         "websites supported by yt-dlp.\n\n"
@@ -1185,6 +1187,187 @@ async def cmd_unban(event):
 # =========================================
 # Main Link Parser Interaction
 # =========================================
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/batch(?:@\w+)?(?:\s+)(https?://\S+)\s*$"))
+async def batch_playlist(event):
+    """Sequential batch processing for user-owned or otherwise authorized playlists.
+
+    Playlist extraction is flat (no media downloaded during discovery); each entry
+    is then independently checked and downloaded through the existing downloader.
+    DRM-protected or otherwise inaccessible entries fail normally and are skipped.
+    """
+    if not await check_user(event):
+        return
+    url = event.pattern_match.group(1).strip()
+    if not is_valid_url(url, bot_config.get("allowed_domains", [])):
+        await event.reply("❌ Please provide a valid public HTTP(S) playlist URL.")
+        return
+
+    user_id = event.sender_id
+    if active_downloads.get(user_id, 0) >= MAX_CONCURRENT:
+        await event.reply(f"⏳ Your active-session limit is {MAX_CONCURRENT}. Please wait.")
+        return
+
+    max_items = max(1, min(int(dl_config.get("max_batch_items", 20)), 100))
+    status = await event.reply("🔎 **Reading playlist entries...**", parse_mode="md")
+
+    def _extract_playlist():
+        opts = downloader._get_base_opts(url)
+        opts.update({"noplaylist": False, "extract_flat": "in_playlist", "skip_download": True})
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not info:
+            return [], "No playlist information returned."
+        entries = info.get("entries")
+        if entries is None:
+            # A single-video URL is not silently treated as a playlist.
+            return [], "This URL did not return a playlist."
+        results = []
+        for entry in entries:
+            if not entry:
+                continue
+            entry_url = entry.get("webpage_url") or entry.get("url")
+            if entry_url and not str(entry_url).startswith(("http://", "https://")):
+                ie_key = entry.get("ie_key") or ""
+                if ie_key.lower() in ("youtube", "youtubeplaylist"):
+                    entry_url = "https://www.youtube.com/watch?v=" + str(entry_url)
+                else:
+                    continue
+            if entry_url:
+                results.append((str(entry_url), str(entry.get("title") or "Video")))
+            if len(results) >= max_items:
+                break
+        return results, None
+
+    try:
+        entries, extract_error = await asyncio.to_thread(_extract_playlist)
+    except Exception as exc:
+        logger.exception("Playlist extraction failed")
+        await status.edit(f"❌ **Playlist could not be read.**\n`{strip_ansi(str(exc))[:220]}`", parse_mode="md")
+        return
+
+    if extract_error or not entries:
+        await status.edit("❌ " + (extract_error or "No downloadable entries found."))
+        return
+
+    count = len(entries)
+    if not has_unlimited_access(user_id):
+        allowed, remaining = db.reserve_daily_tasks(user_id, count, FREE_DAILY_TASKS)
+        if not allowed:
+            await status.edit(
+                f"🔒 Playlist has {count} items, but your free daily allowance is not enough.\n"
+                "Check /plan or contact the owner for a paid plan."
+            )
+            return
+
+    await status.edit(
+        f"📃 **Playlist detected: {count} videos**\n"
+        f"📥 Queue: {count} episodes\n"
+        "🎞 Quality: Best available\n\n"
+        "Starting one-by-one processing...",
+        parse_mode="md",
+    )
+
+    active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
+    completed = failed = 0
+    settings = db.get_user_settings(user_id)
+    try:
+        for index, (item_url, listed_title) in enumerate(entries, 1):
+            try:
+                await status.edit(
+                    f"📃 **Playlist: {count} videos**\n"
+                    f"▶️ Episode {index}/{count} → Extracting metadata...\n"
+                    f"✅ Completed: {completed} | ❌ Failed: {failed}",
+                    parse_mode="md",
+                )
+                info, err = await downloader.get_info(item_url)
+                if not info:
+                    failed += 1
+                    logger.warning("Batch metadata failed for %s: %s", item_url, err)
+                    continue
+
+                dl_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), item_url, info.title, "best")
+                thumb_path = await download_thumbnail(info.thumbnail, downloader.output_dir, info.video_id or f"batch_{index}")
+                result = await downloader.download(item_url, quality="best", preferred_lang=settings.get("audio_language", "auto"))
+                if not result.success or not result.file_path or not os.path.isfile(result.file_path):
+                    failed += 1
+                    db.update_download(dl_id, "failed")
+                    continue
+
+                max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
+                if result.file_size > max_size:
+                    cleanup_file(result.file_path)
+                    failed += 1
+                    db.update_download(dl_id, "too_large")
+                    continue
+
+                extension = settings.get("format_preference", "mp4") or os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
+                filename = generate_stylish_filename(info.title, "best", extension, url=item_url)
+                target_path = os.path.join(downloader.output_dir, f"batch_{index}_{filename}")
+                try:
+                    shutil.move(result.file_path, target_path)
+                except Exception:
+                    target_path = result.file_path
+
+                if settings.get("caption_style") == "stylish":
+                    caption = build_stylish_caption(os.path.basename(target_path))
+                else:
+                    caption = (
+                        f"🎬 **{info.title}**\n🌐 Source: {get_source_tag(item_url)}\n"
+                        f"📊 Quality: Best available\n📦 Size: {format_size(result.file_size)}\n"
+                        f"📃 Episode: {index}/{count}"
+                    )
+                video_attrs = [DocumentAttributeVideo(
+                    duration=max(0, int(info.duration or 0)),
+                    w=max(1, int(info.width or 1920)),
+                    h=max(1, int(info.height or 1080)),
+                    supports_streaming=True,
+                )]
+                await bot.send_file(
+                    event.chat_id, target_path, caption=caption, parse_mode="md",
+                    supports_streaming=True, thumb=thumb_path, attributes=video_attrs,
+                )
+
+                dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
+                if dump_channel_id and int(dump_channel_id) != int(event.chat_id):
+                    try:
+                        await bot.send_file(
+                            int(dump_channel_id), target_path, caption=caption, parse_mode="md",
+                            supports_streaming=True, thumb=thumb_path, attributes=video_attrs,
+                        )
+                    except Exception:
+                        logger.exception("Batch dump-channel upload failed for episode %s", index)
+
+                completed += 1
+                db.update_download(dl_id, "completed", result.file_size)
+                if dl_config.get("cleanup_after_upload", True):
+                    cleanup_file(target_path)
+                if thumb_path:
+                    cleanup_file(thumb_path)
+            except Exception as item_exc:
+                failed += 1
+                logger.exception("Batch episode %s failed: %s", index, item_exc)
+                # Continue with the next entry; one failure does not abort the queue.
+
+            try:
+                await status.edit(
+                    f"📃 **Playlist processing**\n"
+                    f"▶️ Episode {index}/{count}\n"
+                    f"✅ Completed: {completed}\n❌ Failed: {failed}\n"
+                    f"⏳ Remaining: {count-index}",
+                    parse_mode="md",
+                )
+            except Exception:
+                pass
+
+        await status.edit(
+            f"🏁 **Batch finished!**\n\n📃 Total: {count}\n"
+            f"✅ Completed: {completed}\n❌ Failed: {failed}",
+            parse_mode="md",
+        )
+    finally:
+        active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
+
 
 @bot.on(events.NewMessage(func=lambda e: e.is_private and bool(e.raw_text) and not e.raw_text.startswith("/")))
 async def handle_url(event):
