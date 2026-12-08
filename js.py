@@ -133,7 +133,7 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
 
     source_tag = get_source_tag(url)
     codec_tag = "AAC" if res_str == "AUDIO" else "AAC2.0.H.264"
-    return f"{clean_title}.{res_str}.{source_tag}.WEB-DL.{codec_tag}-Ronak.{extension}"
+    return f"{clean_title}.{res_str}.{source_tag}.WEB-DL.{codec_tag}-Shitij.{extension}"
 
 
 def build_stylish_caption(filename: str) -> str:
@@ -837,6 +837,19 @@ async def check_user(event) -> bool:
 # Command Handling Logic
 # =========================================
 
+START_HELP_BANNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "allu_ott_banner.png")
+
+async def send_start_help_banner(event, caption: str):
+    """Send the shared ALLU OTT guide banner with the command text as its caption."""
+    if os.path.isfile(START_HELP_BANNER):
+        try:
+            await bot.send_file(event.chat_id, START_HELP_BANNER, caption=caption, parse_mode="md")
+            return
+        except Exception as exc:
+            logger.warning("Could not send start/help banner; sending text instead: %s", exc)
+    await event.reply(caption, parse_mode="md")
+
+
 @bot.on(events.NewMessage(pattern=r"/start"))
 async def cmd_start(event):
     if not await check_user(event):
@@ -860,25 +873,29 @@ async def cmd_start(event):
         "🚧 **Baki OTTs Coming...**\n\n"
         "Use `/plan` to check plans. For details, DM @Allu_Otts_Support."
     )
-    await event.reply(welcome, parse_mode="md")
+    await send_start_help_banner(event, welcome)
 
 
 @bot.on(events.NewMessage(pattern=r"/help"))
 async def cmd_help(event):
     if not await check_user(event):
         return
-    await event.reply(
+    help_text = (
         "📖 **ALLU OTT Downloader Help**\n\n"
-        "Send one or more HTTP/HTTPS video links, then choose a quality.\n\n"
-        "Sources include Hotstar, YouTube, Instagram, Google Drive, Gofile, "
-        "Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
+        "1️⃣ Send one or more HTTP/HTTPS video links.\n"
+        "2️⃣ Choose your preferred video quality.\n"
+        "3️⃣ Wait while the bot downloads and uploads your video.\n\n"
+        "✅ **Supported Sources:** Hotstar, YouTube, Instagram, Google Drive, "
+        "Gofile, Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
         "websites supported by yt-dlp.\n\n"
-        "Telegram links work only when this bot can access the post. "
+        "🎬 Movies & Series are supported where the source allows downloading.\n"
+        "🔗 Multi-link: send up to 5 links in one message.\n\n"
+        "⚠️ Telegram links work only when this bot can access the post. "
         "Private posts require the bot to be a member. DRM-protected, "
         "expired, region-blocked or login-restricted streams may not download.\n\n"
-        "Use `/plan` or contact @Allu_Otts_Support.",
-        parse_mode="md",
+        "💎 Use `/plan` for plans. Support: @Allu_Otts_Support"
     )
+    await send_start_help_banner(event, help_text)
 
 
 @bot.on(events.NewMessage(pattern=r"/plan"))
