@@ -133,7 +133,7 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
 
     source_tag = get_source_tag(url)
     codec_tag = "AAC" if res_str == "AUDIO" else "AAC2.0.H.264"
-    return f"{clean_title}.{res_str}.{source_tag}.WEB-DL.{codec_tag}-Ronak.{extension}"
+    return f"{clean_title}.{res_str}.{source_tag}.WEB-DL.{codec_tag}-Shitij.{extension}"
 
 
 def build_stylish_caption(filename: str) -> str:
@@ -886,7 +886,7 @@ async def cmd_plan(event):
     if not await check_user(event):
         return
     await event.reply(
-        "💎 **ALLU OTT Downloader Plans**\n\n"
+        "💎 **Shitij OTT Downloader Plans**\n\n"
         "For current pricing and subscription details, DM @Shitijbro.",
         parse_mode="md",
     )
