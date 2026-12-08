@@ -35,12 +35,22 @@ def setup_logging(level: str = "INFO", log_file: str = "bot.log"):
         ],
     )
 
+DEFAULT_ALLOWED_DOMAINS = [
+    "youtube.com", "youtu.be", "youtube-nocookie.com",
+    "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv",
+    "vimeo.com", "hotstar.com", "jiohotstar.com",
+]
+
 def is_valid_url(url: str, allowed_domains: list[str]) -> bool:
-    """Check if a URL belongs to an allowed domain."""
+    """Allow configured domains plus common yt-dlp video platforms."""
     try:
-        parsed = urlparse(url)
-        domain = parsed.netloc.lower()
-        return any(domain == d or domain.endswith(f".{d}") for d in allowed_domains)
+        parsed = urlparse(url.strip())
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+        domain = (parsed.hostname or "").lower().rstrip(".")
+        domains = set(DEFAULT_ALLOWED_DOMAINS)
+        domains.update(str(d).lower().strip().lstrip(".") for d in (allowed_domains or []))
+        return any(domain == d or domain.endswith("." + d) for d in domains if d)
     except Exception:
         return False
 
@@ -84,7 +94,7 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
     elif res_str == "audio":
         res_str = "AUDIO"
     
-    filename = f"{clean_title}.{res_str}.JH.WEB-DL.AAC2.0.H.264-Ronak.{extension}"
+    filename = f"{clean_title}.{res_str}.JH.WEB-DL.AAC2.0.H.264-Shitij.{extension}"
     return filename
 
 def build_stylish_caption(filename: str) -> str:
@@ -109,7 +119,6 @@ async def download_thumbnail(url: str, output_dir: str, video_id: str) -> Option
         ensure_dir(output_dir)
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://www.hotstar.com/",
         }
         req = urllib.request.Request(url, headers=headers)
         
@@ -383,7 +392,6 @@ class VideoDownloader:
             "fragment_retries": 3,
             "http_headers": {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Referer": "https://www.hotstar.com/",
                 "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
             }
         }
@@ -472,7 +480,15 @@ class VideoDownloader:
                 if preferred_lang and preferred_lang != "auto":
                     audio_selector = f"[language={preferred_lang}]"
 
-                if format_id:
+                if quality == "audio":
+                    opts["format"] = "bestaudio/best"
+                    if ffmpeg_available:
+                        opts["postprocessors"] = [{
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "mp3",
+                            "preferredquality": "192",
+                        }]
+                elif format_id:
                     if ffmpeg_available:
                         opts["format"] = f"{format_id}+bestaudio{audio_selector}/bestaudio"
                     else:
@@ -545,7 +561,7 @@ class VideoDownloader:
                         # Secondary fallback: scan for standard extensions of the prepared filename
                         if not actual_file and file_path:
                             base, _ = os.path.splitext(file_path)
-                            for ext in [".mp4", ".mkv", ".webm", ".m4a"]:
+                            for ext in [".mp4", ".mkv", ".webm", ".m4a", ".mp3"]:
                                 candidate = base + ext
                                 if os.path.exists(candidate):
                                     actual_file = candidate
@@ -608,6 +624,11 @@ config = load_config()
 tg = config["telegram"]
 dl_config = config["download"]
 bot_config = config["bot"]
+# Preserve any custom domains while enabling common video platforms by default.
+configured_domains = bot_config.get("allowed_domains", []) or []
+bot_config["allowed_domains"] = list(dict.fromkeys(
+    [str(x).lower().strip() for x in configured_domains if str(x).strip()]
+))
 
 # Logging Initialization
 setup_logging(
@@ -671,8 +692,8 @@ async def cmd_start(event):
 
     welcome = (
         "\n"
-        "\U0001F3AC **JioHotstar Video Downloader Bot**\n\n"
-        "Send me a JioHotstar link and I will process and download the video for you!\n\n"
+        "\U0001F3AC **Multi-Platform Video Downloader Bot**\n\n"
+        "Send me a supported video link and I will process and download it for you!\n\n"
         "**Commands:**\n"
         "\u2022 `/start` -- Display welcome info\n"
         "\u2022 `/help` -- Detailed user guide\n"
@@ -693,7 +714,7 @@ async def cmd_help(event):
     help_text = (
         "\U0001F4D6 **How to Use This Bot**\n\n"
         "**1. Basic Download**\n"
-        "Simply send me any JioHotstar link:\n"
+        "Simply send me a supported video link:\n"
         "`https://www.jiohotstar.com/movies/example/123456`\n\n"
         "**2. Settings Customization (`/setting`)**\n"
         "Configure custom formats (MP4/MKV) and switch to premium Scene-Tag caption blocks!\n\n"
@@ -842,8 +863,8 @@ async def handle_url(event):
     urls = extract_urls(event.text)
     if not urls:
         await event.reply(
-            "\U0001F517 No valid URLs found. Please send a direct JioHotstar stream link.\n"
-            "Example: `https://www.jiohotstar.com/movies/...`",
+            "\U0001F517 No valid URL found. Please send a video link from a supported platform.\n"
+            "Examples: YouTube, Dailymotion, Bilibili, Vimeo or JioHotstar.",
             parse_mode="md",
         )
         return
@@ -852,8 +873,9 @@ async def handle_url(event):
 
     if not is_valid_url(url, bot_config.get("allowed_domains", [])):
         await event.reply(
-            "\u274c This URL format is unrecognized.\n"
-            "We only support active links from `jiohotstar.com` and `hotstar.com`.",
+            "\u274c This website is not enabled in the supported-domain list.\n"
+            "Supported by default: YouTube, Dailymotion, Bilibili, Vimeo and JioHotstar. "
+            "Other yt-dlp sites can be added in `config.yaml`.",
             parse_mode="md",
         )
         return
@@ -1140,6 +1162,33 @@ async def callback_download(event):
             ],
         )
 
+        # Optional second upload to the configured Telegram dump/backup channel.
+        # Set download.dump_channel_id in config.yaml and add this bot as a channel admin.
+        dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
+        if dump_channel_id:
+            try:
+                dump_target = int(dump_channel_id)
+                if dump_target != int(event.chat_id):
+                    await bot.send_file(
+                        dump_target,
+                        actual_upload_path,
+                        caption=caption,
+                        parse_mode="md",
+                        supports_streaming=True,
+                        thumb=thumbnail_path,
+                        attributes=[
+                            DocumentAttributeVideo(
+                                duration=video_info.duration or 0,
+                                w=int(height) if height.isdigit() and int(height) > 0 else 1920,
+                                h=int(height) if height.isdigit() and int(height) > 0 else 1080,
+                                supports_streaming=True,
+                            )
+                        ],
+                    )
+                    logger.info("Backup uploaded to configured dump channel.")
+            except Exception as dump_error:
+                logger.exception("User upload succeeded but dump-channel backup failed: %s", dump_error)
+
         elapsed = time.time() - start_time
         await event.edit(
             f"\u2705 **Download Complete!**\n\n"
@@ -1178,7 +1227,7 @@ async def callback_download(event):
 
 async def main():
     logger.info("=" * 60)
-    logger.info("JioHotstar Downloader Bot is waking up...")
+    logger.info("Multi-Platform Video Downloader Bot is waking up...")
     logger.info("=" * 60)
 
     me = await bot.get_me()
