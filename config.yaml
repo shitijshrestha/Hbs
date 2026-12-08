@@ -8,16 +8,10 @@ download:
   max_file_size_mb: 2000
   default_quality: "best"
   cleanup_after_upload: true
-  dump_channel_id: null  # Set your private dump channel ID (e.g. -1001234567890)
   proxy: ""
   cookiefile: "cookies.txt"  # <-- Make sure this is set to "cookies.txt"
 
 bot:
-  owner_id: 0  # Replace 0 with your Telegram numeric user ID
-  required_channels:
-    - "@Shitijbrobots"
-    - "@ShitijRips"
-  free_daily_tasks: 2
   admin_ids:
     - 6403142441
   max_concurrent_downloads: 3
