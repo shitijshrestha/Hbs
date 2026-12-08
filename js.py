@@ -6,7 +6,11 @@ import sqlite3
 import shutil
 import logging
 import asyncio
+import base64
+import ipaddress
+import tempfile
 from pathlib import Path
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
@@ -39,18 +43,26 @@ DEFAULT_ALLOWED_DOMAINS = [
     "youtube.com", "youtu.be", "youtube-nocookie.com",
     "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv",
     "vimeo.com", "hotstar.com", "jiohotstar.com",
+    "instagram.com", "drive.google.com", "docs.google.com",
+    "gofile.io", "telegram.me", "t.me",
 ]
 
-def is_valid_url(url: str, allowed_domains: list[str]) -> bool:
-    """Allow configured domains plus common yt-dlp video platforms."""
+def is_valid_url(url: str, allowed_domains: list[str] = None) -> bool:
+    """Accept public HTTP(S) links; yt-dlp determines whether the site is supported."""
     try:
         parsed = urlparse(url.strip())
-        if parsed.scheme.lower() not in ("http", "https"):
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
             return False
-        domain = (parsed.hostname or "").lower().rstrip(".")
-        domains = set(DEFAULT_ALLOWED_DOMAINS)
-        domains.update(str(d).lower().strip().lstrip(".") for d in (allowed_domains or []))
-        return any(domain == d or domain.endswith("." + d) for d in domains if d)
+        host = parsed.hostname.lower().rstrip(".")
+        if host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal", ".localhost")):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                return False
+        except ValueError:
+            pass
+        return True
     except Exception:
         return False
 
@@ -84,18 +96,46 @@ def format_duration(seconds: int) -> str:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
 
-def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4") -> str:
-    """Creates a standardized Scene-tag format filename matching user's specific request style."""
-    clean_title = re.sub(r'[\s\-_\:\,\.\(\)]+', '.', title)
-    clean_title = clean_title.strip('.')
+def get_source_tag(url: str) -> str:
+    """Return a source-specific release tag so YouTube is never mislabeled JH."""
+    host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
+    if host.endswith(("hotstar.com", "jiohotstar.com")):
+        return "JH"
+    if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+        return "YOUTUBE"
+    if host.endswith(("instagram.com", "instagr.am")):
+        return "INSTAGRAM"
+    if host.endswith(("drive.google.com", "docs.google.com")):
+        return "GDRIVE"
+    if host.endswith("gofile.io"):
+        return "GOFILE"
+    if host.endswith(("t.me", "telegram.me")):
+        return "TELEGRAM"
+    if host.endswith(("dailymotion.com", "dai.ly")):
+        return "DAILYMOTION"
+    if host.endswith(("bilibili.com", "b23.tv")):
+        return "BILIBILI"
+    if host.endswith("vimeo.com"):
+        return "VIMEO"
+    if ".m3u8" in (url or "").lower():
+        return "HLS"
+    return re.sub(r"[^A-Z0-9]+", "", host.split(".")[0].upper())[:18] or "WEB"
+
+
+def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4", url: str = "") -> str:
+    """Build the existing release-style filename using the correct source tag."""
+    clean_title = re.sub(r'[\s\-_\,\.\(\)\:]+', '.', title or "Video")
+    clean_title = re.sub(r"[^A-Za-z0-9.]+", ".", clean_title).strip(".") or "Video"
     res_str = f"{resolution}" if resolution else "720p"
     if res_str == "best":
         res_str = "1080p"
     elif res_str == "audio":
         res_str = "AUDIO"
-    
-    filename = f"{clean_title}.{res_str}.JH.WEB-DL.AAC2.0.H.264-Ronak.{extension}"
-    return filename
+
+    source_tag = get_source_tag(url)
+    codec_tag = "AAC" if res_str == "AUDIO" else "AAC2.0.H.264"
+    return f"{clean_title}.{res_str}.{source_tag}.WEB-DL.{codec_tag}-Shitij.{extension}"
+
 
 def build_stylish_caption(filename: str) -> str:
     """Generates clean stylish caption blocks containing ONLY the standard Scene-tag file name."""
@@ -147,13 +187,12 @@ async def download_thumbnail(url: str, output_dir: str, video_id: str) -> Option
                             pass
                         return final_jpg_path
                     except Exception as pil_err:
-                        logger.warning(f"PIL conversion failed, copying raw file: {pil_err}")
-                        shutil.copy(temp_raw_path, final_jpg_path)
+                        logger.warning(f"PIL conversion failed; skipping thumbnail: {pil_err}")
                         try:
                             os.remove(temp_raw_path)
                         except Exception:
                             pass
-                        return final_jpg_path
+                        return None
             except Exception as e:
                 logger.error(f"Thumbnail download extraction failed: {e}")
                 return None
@@ -232,6 +271,20 @@ class Database:
                     audio_language TEXT DEFAULT 'auto'
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS paid_users (
+                    user_id INTEGER PRIMARY KEY,
+                    expires_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily_usage (
+                    user_id INTEGER NOT NULL,
+                    usage_date TEXT NOT NULL,
+                    task_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (user_id, usage_date)
+                )
+            """)
             conn.commit()
         logger.info("Database initialized successfully.")
 
@@ -258,6 +311,43 @@ class Database:
                 (int(ban), user_id),
             )
             conn.commit()
+
+    def add_paid(self, user_id: int, days: int):
+        expires = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT OR REPLACE INTO paid_users(user_id, expires_at) VALUES (?, ?)", (user_id, expires))
+            conn.commit()
+        return expires
+
+    def is_paid(self, user_id: int) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT expires_at FROM paid_users WHERE user_id=?", (user_id,)).fetchone()
+            if not row:
+                return False
+            try:
+                expires = datetime.fromisoformat(row[0])
+                if expires > datetime.now(timezone.utc):
+                    return True
+            except ValueError:
+                pass
+            conn.execute("DELETE FROM paid_users WHERE user_id=?", (user_id,))
+            conn.commit()
+            return False
+
+    def reserve_daily_tasks(self, user_id: int, count: int, limit: int = 2) -> tuple[bool, int]:
+        today = datetime.now(timezone.utc).date().isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT task_count FROM daily_usage WHERE user_id=? AND usage_date=?", (user_id, today)).fetchone()
+            used = int(row[0]) if row else 0
+            if used + count > limit:
+                return False, max(0, limit - used)
+            conn.execute("INSERT INTO daily_usage(user_id, usage_date, task_count) VALUES(?,?,?) ON CONFLICT(user_id, usage_date) DO UPDATE SET task_count=task_count+excluded.task_count", (user_id, today, count))
+            conn.commit()
+            return True, max(0, limit - used - count)
+
+    def all_user_ids(self) -> list[int]:
+        with sqlite3.connect(self.db_path) as conn:
+            return [int(row[0]) for row in conn.execute("SELECT user_id FROM users").fetchall()]
 
     def get_user_settings(self, user_id: int) -> dict:
         with sqlite3.connect(self.db_path) as conn:
@@ -361,6 +451,8 @@ class VideoInfo:
     description: str = ""
     webpage_url: str = ""
     video_id: str = ""
+    width: int = 1920
+    height: int = 1080
 
 @dataclass
 class DownloadResult:
@@ -371,17 +463,39 @@ class DownloadResult:
     title: str = ""
     error: str = ""
 
+def parse_telegram_message_url(url: str):
+    """Parse t.me/<channel>/<message> and t.me/c/<id>/<message> URLs."""
+    try:
+        parsed = urlparse(url)
+        if (parsed.hostname or "").lower() not in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}:
+            return None
+        parts = [x for x in parsed.path.split("/") if x]
+        if parts and parts[0] == "s":
+            parts = parts[1:]
+        if len(parts) >= 3 and parts[0] == "c":
+            return int("-100" + parts[1]), int(parts[2])
+        if len(parts) >= 2 and parts[1].isdigit():
+            return parts[0], int(parts[1])
+        return None
+    except Exception:
+        return None
+
+
 class VideoDownloader:
     """Asynchronous wrapper wrapping yt-dlp video acquisition with Anti-Block Headers."""
 
-    def __init__(self, output_dir: str = "./downloads", default_quality: str = "best", proxy: str = None, cookiefile: str = None):
+    def __init__(self, output_dir: str = "./downloads", default_quality: str = "best", proxy: str = None, cookiefile: str = None, hotstar_cookiefile: str = None, impersonate: str = None, cookies_dir: str = None):
         self.output_dir = os.path.abspath(output_dir)
         self.default_quality = default_quality
         self.proxy = proxy if proxy and proxy.strip() else None
         self.cookiefile = cookiefile if cookiefile and cookiefile.strip() else None
+        self.hotstar_cookiefile = hotstar_cookiefile if hotstar_cookiefile and hotstar_cookiefile.strip() else None
+        self.cookies_dir = os.path.abspath(cookies_dir) if cookies_dir else os.path.dirname(os.path.abspath(__file__))
+        self.impersonate = impersonate if impersonate and impersonate.strip() else None
         ensure_dir(self.output_dir)
+        self.telegram_client = None
 
-    def _get_base_opts(self) -> dict:
+    def _get_base_opts(self, url: str = None) -> dict:
         opts = {
             "quiet": True,
             "no_warnings": True,
@@ -397,13 +511,101 @@ class VideoDownloader:
         }
         if self.proxy:
             opts["proxy"] = self.proxy
-        if self.cookiefile and os.path.exists(self.cookiefile):
+
+        # Pick a platform-specific Netscape cookies file automatically.
+        # Filenames are matched case-insensitively; files may be in the configured
+        # cookies_dir, a ./cookies folder, or the script directory.
+        host = (urlparse(url).hostname or "").lower() if url else ""
+        cookie_names = []
+        if "dailymotion." in host:
+            cookie_names = ["dailymotion_cookies.txt"]
+        elif "vimeo.com" in host:
+            cookie_names = ["vimeo_cookies.txt"]
+        elif host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+            cookie_names = ["youtube_cookies.txt"]
+        elif host.endswith(("hotstar.com", "jiohotstar.com")):
+            cookie_names = ["hotstar_cookies.txt", "hotstar.cookies.txt"]
+            if self.hotstar_cookiefile:
+                cookie_names.insert(0, os.path.basename(self.hotstar_cookiefile))
+        # Generic cookies.txt is a fallback only; platform-specific files win.
+        cookie_names.append(os.path.basename(self.cookiefile) if self.cookiefile else "cookies.txt")
+        cookie_names.append("cookies.txt")
+
+        search_dirs = list(dict.fromkeys([
+            self.cookies_dir,
+            os.path.join(self.cookies_dir, "cookies"),
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploader"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".jota", "uploader"),
+            "/storage/emulated/0/.jota/uploader",
+        ]))
+        selected_cookie = None
+        for folder in search_dirs:
+            if not os.path.isdir(folder):
+                continue
+            try:
+                existing = {name.lower(): os.path.join(folder, name) for name in os.listdir(folder)}
+            except OSError:
+                continue
+            for wanted in cookie_names:
+                candidate = existing.get(wanted.lower())
+                if candidate and os.path.isfile(candidate):
+                    selected_cookie = candidate
+                    break
+            if selected_cookie:
+                break
+
+        if selected_cookie:
+            opts["cookiefile"] = selected_cookie
+            logger.info("Using %s cookies from: %s", (cookie_names[0].split("_")[0]), selected_cookie)
+        elif self.cookiefile and os.path.isfile(self.cookiefile):
             opts["cookiefile"] = self.cookiefile
+        else:
+            logger.info("No matching cookie file found for host %s; continuing without cookies.", host)
+
+        # Optional browser impersonation; requires yt-dlp's curl-cffi support.
+        if self.impersonate:
+            opts["impersonate"] = self.impersonate
+        if is_hotstar:
+            opts["http_headers"].update({
+                "Referer": "https://www.hotstar.com/",
+                "Origin": "https://www.hotstar.com",
+            })
         return opts
 
     async def get_info(self, url: str) -> Tuple[Optional[VideoInfo], Optional[str]]:
         """Fetch metadata, returning a tuple of (VideoInfo, OptionalErrorString)."""
-        opts = self._get_base_opts()
+        tg_link = parse_telegram_message_url(url)
+        if tg_link:
+            if not self.telegram_client:
+                return None, "Telegram client is not initialized."
+            try:
+                entity, message_id = tg_link
+                message = await self.telegram_client.get_messages(entity, ids=message_id)
+                if not message or not message.media:
+                    return None, "Telegram post not found, or bot cannot access the post."
+                doc = getattr(message, "document", None)
+                mime = getattr(doc, "mime_type", "") or ""
+                if not (mime.startswith("video/") or getattr(message, "video", None)):
+                    return None, "Telegram post does not contain a video."
+                title_lines = (getattr(message, "message", None) or "").strip().splitlines()
+                title = title_lines[0][:120] if title_lines else f"Telegram_{message_id}"
+                duration = 0
+                for attr in getattr(doc, "attributes", []) or []:
+                    if getattr(attr, "duration", None):
+                        duration = int(attr.duration)
+                return VideoInfo(
+                    title=title, duration=duration, url=url,
+                    formats=[{"format_id":"telegram", "label":"Original", "height":720,
+                              "ext":"mp4", "filesize":0, "bitrate":"N/A",
+                              "vcodec":"original", "acodec":"original"}],
+                    description="Telegram video post", webpage_url=url, video_id=f"tg_{message_id}"
+                ), None
+            except Exception as e:
+                logger.exception("Telegram link metadata fetch failed")
+                return None, f"Telegram link error: {e}"
+        opts = self._get_base_opts(url)
         opts["skip_download"] = True
 
         def _extract():
@@ -451,7 +653,9 @@ class VideoDownloader:
                         formats=unique_formats,
                         description=info.get("description", "")[:300],
                         webpage_url=info.get("webpage_url", url),
-                        video_id=str(info.get("id", f"vid_{int(time.time())}"))
+                        video_id=str(info.get("id", f"vid_{int(time.time())}")),
+                        width=int(info.get("width") or 1920),
+                        height=int(info.get("height") or 1080)
                     )
                     return v_info, None
             except Exception as e:
@@ -468,11 +672,30 @@ class VideoDownloader:
         preferred_lang: str = "auto",
         progress_hook=None,
     ) -> DownloadResult:
-        """Download remote video file via yt-dlp."""
+        """Download remote video via yt-dlp or an accessible Telegram post."""
+        tg_link = parse_telegram_message_url(url)
+        if tg_link:
+            try:
+                if not self.telegram_client:
+                    return DownloadResult(success=False, error="Telegram client is not initialized.")
+                entity, message_id = tg_link
+                message = await self.telegram_client.get_messages(entity, ids=message_id)
+                if not message or not message.media:
+                    return DownloadResult(success=False, error="Telegram post is unavailable or has no media.")
+                file_path = await self.telegram_client.download_media(
+                    message, file=os.path.join(self.output_dir, f"telegram_{message_id}")
+                )
+                if not file_path or not os.path.isfile(file_path):
+                    return DownloadResult(success=False, error="Telegram media download failed.")
+                return DownloadResult(success=True, file_path=file_path,
+                                      file_size=os.path.getsize(file_path), title=f"Telegram_{message_id}")
+            except Exception as e:
+                logger.exception("Telegram media download failed")
+                return DownloadResult(success=False, error=str(e))
 
         def _download():
             try:
-                opts = self._get_base_opts()
+                opts = self._get_base_opts(url)
                 ffmpeg_available = shutil.which("ffmpeg") is not None
 
                 # Format selection logic with Multi-Language Audio support
@@ -641,23 +864,52 @@ bot = TelegramClient("bot_session", tg["api_id"], tg["api_hash"]).start(
     bot_token=tg["bot_token"]
 )
 
-# Resolve Cookie File location dynamically
+# Resolve cookie paths relative to this script (Railway working directory may differ).
 script_dir = os.path.dirname(os.path.abspath(__file__))
-cookie_setting = dl_config.get("cookiefile", None)
-if cookie_setting:
-    if not os.path.isabs(cookie_setting):
-        cookie_path = os.path.join(script_dir, cookie_setting)
-    else:
-        cookie_path = cookie_setting
-else:
-    cookie_path = None
+
+def resolve_config_path(value):
+    if not value:
+        return None
+    value = os.path.expanduser(str(value))
+    return value if os.path.isabs(value) else os.path.join(script_dir, value)
+
+cookie_path = resolve_config_path(dl_config.get("cookiefile") or os.getenv("YTDLP_COOKIEFILE"))
+hotstar_cookie_path = resolve_config_path(
+    dl_config.get("hotstar_cookiefile") or os.getenv("HOTSTAR_COOKIEFILE")
+)
+
+# Railway-friendly option: store the Netscape cookies.txt contents as a secret
+# environment variable, not in Git. Base64 avoids multiline environment issues.
+hotstar_cookie_b64 = os.getenv("HOTSTAR_COOKIES_BASE64")
+if hotstar_cookie_b64 and not hotstar_cookie_path:
+    try:
+        cookie_bytes = base64.b64decode(hotstar_cookie_b64, validate=True)
+        if not cookie_bytes.startswith(b"# Netscape HTTP Cookie File") and not cookie_bytes.startswith(b"# HTTP Cookie File"):
+            raise ValueError("Cookie data is not in Netscape cookies.txt format")
+        hotstar_cookie_path = os.path.join(tempfile.gettempdir(), "hotstar_cookies.txt")
+        with open(hotstar_cookie_path, "wb") as cookie_out:
+            cookie_out.write(cookie_bytes)
+        try:
+            os.chmod(hotstar_cookie_path, 0o600)
+        except OSError:
+            pass
+        logger.info("Loaded Hotstar cookies from Railway environment secret.")
+    except Exception as cookie_error:
+        logger.error("Could not load HOTSTAR_COOKIES_BASE64: %s", cookie_error)
+
+if hotstar_cookie_path and not os.path.isfile(hotstar_cookie_path):
+    logger.warning("Hotstar cookie file configured but not found: %s", hotstar_cookie_path)
 
 downloader = VideoDownloader(
     output_dir=dl_config.get("output_dir", "./downloads"),
     default_quality=dl_config.get("default_quality", "best"),
     proxy=dl_config.get("proxy", None),
     cookiefile=cookie_path,
+    hotstar_cookiefile=hotstar_cookie_path,
+    impersonate=dl_config.get("impersonate", os.getenv("YTDLP_IMPERSONATE")),
+    cookies_dir=resolve_config_path(dl_config.get("cookies_dir") or os.getenv("YTDLP_COOKIES_DIR") or "."),
 )
+downloader.telegram_client = bot
 
 db = Database()
 
@@ -667,17 +919,53 @@ MAX_CONCURRENT = bot_config.get("max_concurrent_downloads", 3)
 
 
 # Permission checks
-def is_admin(user_id: int) -> bool:
-    return user_id in bot_config.get("admin_ids", [])
+OWNER_ID = int(bot_config.get("owner_id") or os.getenv("OWNER_ID") or 0)
+ADMIN_IDS = {int(x) for x in (bot_config.get("admin_ids") or [])}
+REQUIRED_CHANNELS = bot_config.get("required_channels") or ["@Shitijbrobots", "@ShitijRips"]
+FREE_DAILY_TASKS = int(bot_config.get("free_daily_tasks", 2))
 
-async def check_user(event) -> bool:
-    user = event.sender
+
+def is_owner(user_id: int) -> bool:
+    return bool(OWNER_ID and int(user_id) == OWNER_ID)
+
+
+def is_admin(user_id: int) -> bool:
+    return is_owner(user_id) or int(user_id) in ADMIN_IDS
+
+
+def has_unlimited_access(user_id: int) -> bool:
+    return is_admin(user_id) or db.is_paid(user_id)
+
+
+async def is_member_of_required_channels(user_id: int) -> bool:
+    for channel in REQUIRED_CHANNELS:
+        try:
+            entity = await bot.get_entity(channel)
+            await bot.get_permissions(entity, user_id)
+        except Exception:
+            return False
+    return True
+
+
+async def check_user(event, require_membership: bool = True) -> bool:
+    user = await event.get_sender()
+    if not user:
+        return False
     user_id = user.id
     username = user.username or user.first_name or str(user_id)
     db.add_user(user_id, username)
     if db.is_banned(user_id):
-        await event.reply("\U0001F6AB You are banned from using this bot.")
+        await event.reply("🚫 You are banned from using this bot.")
         return False
+    if require_membership and not is_admin(user_id):
+        if not await is_member_of_required_channels(user_id):
+            await event.reply(
+                "🔒 **You haven't subscribed yet.**\n\n"
+                "Join both channels first, then send /start again:\n"
+                "• https://t.me/Shitijbrobots\n• https://t.me/ShitijRips\n\n"
+                "Check /plan and contact the owner to get a subscription.", parse_mode="md"
+            )
+            return False
     return True
 
 
@@ -689,19 +977,24 @@ async def check_user(event) -> bool:
 async def cmd_start(event):
     if not await check_user(event):
         return
-
     welcome = (
-        "\n"
-        "\U0001F3AC **Multi-Platform Video Downloader Bot**\n\n"
-        "Send me a supported video link and I will process and download it for you!\n\n"
-        "**Commands:**\n"
-        "\u2022 `/start` -- Display welcome info\n"
-        "\u2022 `/help` -- Detailed user guide\n"
-        "\u2022 `/setting` -- Manage format preferences & captions\n"
-        "\u2022 `/stats` -- Check operational stats (Admin)\n"
-        "\u2022 `/ban <user_id>` -- Ban a user (Admin)\n"
-        "\u2022 `/unban <user_id>` -- Unban a user (Admin)\n\n"
-        "Send any link directly to start processing! \U0001F680\n"
+        "🔥 **Shitij OTT Downloader** 🔥\n\n"
+        "✅ **Supported OTTs & Sources:**\n"
+        "🎬 JioHotstar / Hotstar\n"
+        "🎭 YouTube\n"
+        "🎥 Instagram\n"
+        "🎬 Google Drive\n"
+        "🎞️ Gofile\n"
+        "❤️ Telegram Link Support (bot access required)\n"
+        "🍿 M3U8\n"
+        "🎬 Dailymotion\n"
+        "🎥 Bilibili\n"
+        "🎞️ Vimeo\n"
+        "🌐 Other public yt-dlp-supported sites\n\n"
+        "🎖️ **Multi Link Support** (up to 5 links per message)\n\n"
+        "✅ Movies & Series Supported (where available)\n"
+        "🚧 **Best version...**\n\n"
+        "Use `/plan` to check plans. For details, DM @Shitijbro."
     )
     await event.reply(welcome, parse_mode="md")
 
@@ -710,25 +1003,63 @@ async def cmd_start(event):
 async def cmd_help(event):
     if not await check_user(event):
         return
-
-    help_text = (
-        "\U0001F4D6 **How to Use This Bot**\n\n"
-        "**1. Basic Download**\n"
-        "Simply send me a supported video link:\n"
-        "`https://www.jiohotstar.com/movies/example/123456`\n\n"
-        "**2. Settings Customization (`/setting`)**\n"
-        "Configure custom formats (MP4/MKV) and switch to premium Scene-Tag caption blocks!\n\n"
-        "**3. Quality Preferences**\n"
-        "Select your preferred resolution buttons with dynamic bitrate & estimated sizes shown automatically.\n\n"
-        "**4. Supported Formats**\n"
-        "\u2022 Movies\n"
-        "\u2022 TV Episodes\n"
-        "\u2022 Sports clips\n"
-        "\u2022 Trailers & Clips\n\n"
-        "**5. Troubleshooting**\n"
-        "\u2022 **\"Could not fetch video info\"** -- Check if cookies.txt is expired.\n"
+    await event.reply(
+        "📖 **ALLU OTT Downloader Help**\n\n"
+        "Send one or more HTTP/HTTPS video links, then choose a quality.\n\n"
+        "Sources include Hotstar, YouTube, Instagram, Google Drive, Gofile, "
+        "Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
+        "websites supported by yt-dlp.\n\n"
+        "Telegram links work only when this bot can access the post. "
+        "Private posts require the bot to be a member. DRM-protected, "
+        "expired, region-blocked or login-restricted streams may not download.\n\n"
+        "Use `/plan` or contact @Shitijbro.",
+        parse_mode="md",
     )
-    await event.reply(help_text, parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"/plan"))
+async def cmd_plan(event):
+    if not await check_user(event):
+        return
+    await event.reply(
+        "💎 **Shitij OTT Downloader Plans**\n\n"
+        "For current pricing and subscription details, DM @Shitijbro.",
+        parse_mode="md",
+    )
+
+
+@bot.on(events.NewMessage(pattern=r"/addpaid\s+(\d+)\s+(\d+)"))
+async def cmd_addpaid(event):
+    if not is_admin(event.sender_id):
+        return await event.reply("⛔ Admin only.")
+    target, days = map(int, event.pattern_match.groups())
+    if days < 1 or days > 36500:
+        return await event.reply("Usage: /addpaid USER_ID DAYS (1–36500)")
+    expiry = db.add_paid(target, days)
+    await event.reply(f"✅ Paid access enabled for `{target}` for {days} days.\nExpires: `{expiry}`", parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"/broadcast(?:\s+([\s\S]+))?$"))
+async def cmd_broadcast(event):
+    if not is_admin(event.sender_id):
+        return await event.reply("⛔ Admin only.")
+    message = event.pattern_match.group(1)
+    if not message and event.is_reply:
+        replied = await event.get_reply_message()
+        message = replied.message or ""
+    if not message:
+        return await event.reply("Reply to a message or use /broadcast Your message")
+    ids = db.all_user_ids()
+    sent = failed = 0
+    status = await event.reply(f"📣 Broadcasting to {len(ids)} users...")
+    for uid in ids:
+        try:
+            await bot.send_message(uid, message)
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await status.edit(f"✅ Broadcast complete. Sent: {sent} | Failed: {failed}")
 
 
 @bot.on(events.NewMessage(pattern=r"/setting"))
@@ -855,41 +1186,43 @@ async def cmd_unban(event):
 # Main Link Parser Interaction
 # =========================================
 
-@bot.on(events.NewMessage(func=lambda e: e.is_private and not e.text.startswith("/")))
+@bot.on(events.NewMessage(func=lambda e: e.is_private and bool(e.raw_text) and not e.raw_text.startswith("/")))
 async def handle_url(event):
     if not await check_user(event):
         return
-
-    urls = extract_urls(event.text)
+    urls = list(dict.fromkeys(extract_urls(event.raw_text or "")))
     if not urls:
-        await event.reply(
-            "\U0001F517 No valid URL found. Please send a video link from a supported platform.\n"
-            "Examples: YouTube, Dailymotion, Bilibili, Vimeo or JioHotstar.",
-            parse_mode="md",
-        )
+        await event.reply("🔗 Please send one or more HTTP/HTTPS video links.")
         return
-
-    url = urls[0]
-
-    if not is_valid_url(url, bot_config.get("allowed_domains", [])):
-        await event.reply(
-            "\u274c This website is not enabled in the supported-domain list.\n"
-            "Supported by default: YouTube, Dailymotion, Bilibili, Vimeo and JioHotstar. "
-            "Other yt-dlp sites can be added in `config.yaml`.",
-            parse_mode="md",
-        )
+    if len(urls) > 5:
+        await event.reply("⚠️ Maximum 5 links per message. Processing the first 5.")
+        urls = urls[:5]
+    urls = [u for u in urls if is_valid_url(u, bot_config.get("allowed_domains", []))]
+    if not urls:
+        await event.reply("❌ No valid public HTTP/HTTPS links found.")
         return
-
     user_id = event.sender_id
-    current = active_downloads.get(user_id, 0)
-    if current >= MAX_CONCURRENT:
-        await event.reply(
-            f"\u23f3 You have **{current}** pending active downloads. "
-            f"Please wait for your previous items to complete.",
-            parse_mode="md",
-        )
+    if active_downloads.get(user_id, 0) + len(urls) > MAX_CONCURRENT:
+        await event.reply(f"⏳ Your active-session limit is {MAX_CONCURRENT}. Please send fewer links or wait.")
         return
+    if not has_unlimited_access(user_id):
+        allowed, remaining = db.reserve_daily_tasks(user_id, len(urls), FREE_DAILY_TASKS)
+        if not allowed:
+            await event.reply(
+                "🔒 **You haven't subscribed yet.**\n\n"
+                "Your 2 free tasks for today are used. Check /plan and contact the owner to get a subscription.",
+                parse_mode="md"
+            )
+            return
+    if len(urls) > 1:
+        await event.reply(f"🎖️ Multi-link request received: **{len(urls)} links**. Preparing separate download menus.", parse_mode="md")
+    for i, url in enumerate(urls, 1):
+        if len(urls) > 1:
+            await event.reply(f"🔎 **Link {i}/{len(urls)}**", parse_mode="md")
+        await process_one_url(event, url, user_id)
 
+
+async def process_one_url(event, url: str, user_id: int):
     status_msg = await event.reply("\U0001F50D Extracting metadata, please wait...")
 
     # Fetch metadata and parse errors
@@ -898,15 +1231,28 @@ async def handle_url(event):
         clean_error = strip_ansi(extraction_error or "Extraction Engine Returned None")
         sanitized_error = re.sub(r'/[^ ]+/', '.../', clean_error)
         sanitized_error = sanitized_error[:180]
+        host = (urlparse(url).hostname or "").lower()
+        if host.endswith("hotstar.com") or host.endswith("jiohotstar.com"):
+            hint = (
+                "\n\n**Hotstar checks:**\n"
+                "\u2022 Update yt-dlp to the latest nightly build and redeploy.\n"
+                "\u2022 Confirm `hotstar.cookies.txt` is a fresh Netscape-format export from a logged-in browser.\n"
+                "\u2022 Configure `download.hotstar_cookiefile` or Railway `HOTSTAR_COOKIES_BASE64`.\n"
+                "\u2022 Railway must reach Hotstar from a region where this title is available.\n"
+                "\u2022 Cookies do not bypass geo-blocks or DRM; playback may still be unavailable to yt-dlp."
+            )
+        else:
+            hint = (
+                "\n\n**Possible reasons:**\n"
+                "\u2022 Link might have expired or is broken\n"
+                "\u2022 Login cookies may be expired or missing\n"
+                "\u2022 The platform may restrict your server region\n"
+                "\u2022 The stream may use DRM protection"
+            )
 
         await status_msg.edit(
             "\u274c **Could not fetch video info.**\n\n"
-            f"**yt-dlp Response:** `{sanitized_error}`\n\n"
-            "**Possible reasons:**\n"
-            "\u2022 Link might have expired or is broken\n"
-            "\u2022 Video stream is protected by DRM encryption\n"
-            "\u2022 Stream restricts geographic region (Non-India IP address)\n"
-            "\u2022 Stream demands local premium authentication cookies",
+            f"**yt-dlp Response:** `{sanitized_error}`" + hint,
             parse_mode="md",
         )
         return
@@ -1100,7 +1446,7 @@ async def callback_download(event):
 
         # Dynamic Stylish File Renaming & Formatting logic
         format_ext = settings["format_preference"]
-        stylish_filename = generate_stylish_filename(video_info.title, quality_label, format_ext)
+        stylish_filename = generate_stylish_filename(video_info.title, quality_label, format_ext, url=url)
         stylish_filepath = os.path.join(downloader.output_dir, stylish_filename)
 
         try:
@@ -1139,6 +1485,7 @@ async def callback_download(event):
         else:
             caption = (
                 f"\U0001F3AC **{video_info.title}**\n"
+                f"\U0001F310 Source: {get_source_tag(url)}\n"
                 f"\U0001F4CA Resolution: {quality_label}\n"
                 f"\U0001F4E6 Size: {format_size(result.file_size)}"
             )
@@ -1155,8 +1502,8 @@ async def callback_download(event):
             attributes=[
                 DocumentAttributeVideo(
                     duration=video_info.duration or 0,
-                    w=int(height) if height.isdigit() and int(height) > 0 else 1920,
-                    h=int(height) if height.isdigit() and int(height) > 0 else 1080,
+                    w=max(1, int(getattr(video_info, "width", 1920) or 1920)),
+                    h=max(1, int(getattr(video_info, "height", 1080) or 1080)),
                     supports_streaming=True,
                 )
             ],
@@ -1179,8 +1526,8 @@ async def callback_download(event):
                         attributes=[
                             DocumentAttributeVideo(
                                 duration=video_info.duration or 0,
-                                w=int(height) if height.isdigit() and int(height) > 0 else 1920,
-                                h=int(height) if height.isdigit() and int(height) > 0 else 1080,
+                                w=max(1, int(getattr(video_info, "width", 1920) or 1920)),
+                                h=max(1, int(getattr(video_info, "height", 1080) or 1080)),
                                 supports_streaming=True,
                             )
                         ],
@@ -1227,7 +1574,7 @@ async def callback_download(event):
 
 async def main():
     logger.info("=" * 60)
-    logger.info("Multi-Platform Video Downloader Bot is waking up...")
+    logger.info("Shitij OTT Downloader is waking up...")
     logger.info("=" * 60)
 
     me = await bot.get_me()
