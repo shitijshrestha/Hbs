@@ -1,7 +1,7 @@
 telegram:
-  api_id: "25893"
-  api_hash: "6ccc441e2c3fd2349758b"
-  bot_token: "9039849726:AAG."
+  api_id: "25800893"
+  api_hash: "6ccc441e2cbd1ef33ee523fd2349758b"
+  bot_token: "9039849726:AAGooVtXPbsAs93Kjn0gDLZ68MVXS3U6gLQ"
 
 download:
   output_dir: "./downloads"
