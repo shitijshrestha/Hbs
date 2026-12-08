@@ -1,0 +1,1193 @@
+import os
+import sys
+import re
+import time
+import sqlite3
+import shutil
+import logging
+import asyncio
+from pathlib import Path
+from urllib.parse import urlparse
+from dataclasses import dataclass, field
+from typing import Optional, Tuple
+
+import yaml
+import yt_dlp
+from telethon import TelegramClient, events, Button
+from telethon.tl.types import DocumentAttributeVideo
+
+# =========================================
+# Logging & Utilities Setup
+# =========================================
+
+logger = logging.getLogger(__name__)
+
+def setup_logging(level: str = "INFO", log_file: str = "bot.log"):
+    """Configure logging for the application."""
+    numeric_level = getattr(logging, level.upper(), logging.INFO)
+    logging.basicConfig(
+        level=numeric_level,
+        format="%(asctime)s | %(name)-18s | %(levelname)-7s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=[
+            logging.FileHandler(log_file, encoding="utf-8"),
+            logging.StreamHandler(),
+        ],
+    )
+
+def is_valid_url(url: str, allowed_domains: list[str]) -> bool:
+    """Check if a URL belongs to an allowed domain."""
+    try:
+        parsed = urlparse(url)
+        domain = parsed.netloc.lower()
+        return any(domain == d or domain.endswith(f".{d}") for d in allowed_domains)
+    except Exception:
+        return False
+
+def extract_urls(text: str) -> list[str]:
+    """Extract all URLs from a text string."""
+    url_pattern = re.compile(
+        r'https?://[^\s<>"\']+',
+        re.IGNORECASE,
+    )
+    return url_pattern.findall(text)
+
+def format_size(size_bytes: int) -> str:
+    """Convert bytes to a human-readable string."""
+    if size_bytes <= 0:
+        return "0 B"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    i = 0
+    size = float(size_bytes)
+    while size >= 1024 and i < len(units) - 1:
+        size /= 1024
+        i += 1
+    return f"{size:.2f} {units[i]}"
+
+def format_duration(seconds: int) -> str:
+    """Convert seconds to HH:MM:SS or MM:SS."""
+    if seconds <= 0:
+        return "00:00"
+    hours, remainder = divmod(int(seconds), 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4") -> str:
+    """Creates a standardized Scene-tag format filename matching user's specific request style."""
+    clean_title = re.sub(r'[\s\-_\:\,\.\(\)]+', '.', title)
+    clean_title = clean_title.strip('.')
+    res_str = f"{resolution}" if resolution else "720p"
+    if res_str == "best":
+        res_str = "1080p"
+    elif res_str == "audio":
+        res_str = "AUDIO"
+    
+    filename = f"{clean_title}.{res_str}.JH.WEB-DL.AAC2.0.H.264-Ronak.{extension}"
+    return filename
+
+def build_stylish_caption(filename: str) -> str:
+    """Generates clean stylish caption blocks containing ONLY the standard Scene-tag file name."""
+    return f"`{filename}`"
+
+def ensure_dir(path: str):
+    """Create directory if it doesn't exist."""
+    os.makedirs(path, exist_ok=True)
+
+def strip_ansi(text: str) -> str:
+    """Strip ANSI color/escape codes from text."""
+    ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+    return ansi_escape.sub('', text)
+
+async def download_thumbnail(url: str, output_dir: str, video_id: str) -> Optional[str]:
+    """Download video thumbnail, bypass blocks, and convert WebP/PNG directly to clean Telegram-compatible JPEG."""
+    if not url:
+        return None
+    try:
+        import urllib.request
+        ensure_dir(output_dir)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Referer": "https://www.hotstar.com/",
+        }
+        req = urllib.request.Request(url, headers=headers)
+        
+        def _fetch_and_convert():
+            try:
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    img_data = response.read()
+                    temp_raw_path = os.path.join(output_dir, f"raw_{video_id}")
+                    with open(temp_raw_path, "wb") as f:
+                        f.write(img_data)
+                    
+                    final_jpg_path = os.path.join(output_dir, f"thumb_{video_id}.jpg")
+                    
+                    # Convert image format to clean JPEG for seamless Telegram parsing
+                    try:
+                        from PIL import Image
+                        with Image.open(temp_raw_path) as img:
+                            if img.mode != "RGB":
+                                img = img.convert("RGB")
+                            # Standardize thumbnail sizes for high-performance mobile UI rendering
+                            img.thumbnail((320, 320))
+                            img.save(final_jpg_path, "JPEG", quality=85)
+                        try:
+                            os.remove(temp_raw_path)
+                        except Exception:
+                            pass
+                        return final_jpg_path
+                    except Exception as pil_err:
+                        logger.warning(f"PIL conversion failed, copying raw file: {pil_err}")
+                        shutil.copy(temp_raw_path, final_jpg_path)
+                        try:
+                            os.remove(temp_raw_path)
+                        except Exception:
+                            pass
+                        return final_jpg_path
+            except Exception as e:
+                logger.error(f"Thumbnail download extraction failed: {e}")
+                return None
+                
+        return await asyncio.to_thread(_fetch_and_convert)
+    except Exception as e:
+        logger.error(f"Thumbnail thread spawn failed: {e}")
+        return None
+
+
+class ProgressTracker:
+    """Track progress and throttle Telegram UI updates."""
+
+    def __init__(self, callback, total: int = 0, throttle: float = 2.0):
+        self.callback = callback
+        self.total = total
+        self.throttle = throttle
+        self._last_update = 0
+        self._last_percent = -1
+
+    async def update(self, current: int, total: int = None):
+        if total:
+            self.total = total
+        now = time.time()
+        percent = int((current / self.total) * 100) if self.total else 0
+
+        # Update every N seconds or when progress completes
+        if (now - self._last_update >= self.throttle) or percent >= 100:
+            if percent != self._last_percent:
+                self._last_update = now
+                self._last_percent = percent
+                await self.callback(current, self.total, percent)
+
+
+# =========================================
+# SQLite Database Handler
+# =========================================
+
+class Database:
+    """Lightweight SQLite database for configuration settings, logs, and downloads."""
+
+    def __init__(self, db_path: str = "bot_data.db"):
+        self.db_path = db_path
+        self._init_db()
+
+    def _init_db(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    username TEXT,
+                    url TEXT NOT NULL,
+                    title TEXT,
+                    quality TEXT,
+                    file_size INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_seen TEXT NOT NULL,
+                    download_count INTEGER DEFAULT 0,
+                    is_banned INTEGER DEFAULT 0
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS user_settings (
+                    user_id INTEGER PRIMARY KEY,
+                    caption_style TEXT DEFAULT 'stylish',
+                    format_preference TEXT DEFAULT 'mp4',
+                    audio_language TEXT DEFAULT 'auto'
+                )
+            """)
+            conn.commit()
+        logger.info("Database initialized successfully.")
+
+    def add_user(self, user_id: int, username: str = None):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO users (user_id, username, first_seen)
+                   VALUES (?, ?, ?)""",
+                (user_id, username, datetime_now_iso()),
+            )
+            conn.commit()
+
+    def is_banned(self, user_id: int) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT is_banned FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            return bool(row and row[0])
+
+    def ban_user(self, user_id: int, ban: bool = True):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE users SET is_banned = ? WHERE user_id = ?",
+                (int(ban), user_id),
+            )
+            conn.commit()
+
+    def get_user_settings(self, user_id: int) -> dict:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT caption_style, format_preference, audio_language FROM user_settings WHERE user_id = ?", 
+                (user_id,)
+            ).fetchone()
+            if not row:
+                conn.execute(
+                    "INSERT INTO user_settings (user_id) VALUES (?)",
+                    (user_id,)
+                )
+                conn.commit()
+                return {"caption_style": "stylish", "format_preference": "mp4", "audio_language": "auto"}
+            return {
+                "caption_style": row[0],
+                "format_preference": row[1],
+                "audio_language": row[2]
+            }
+
+    def update_user_settings(self, user_id: int, field: str, value: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)",
+                (user_id,)
+            )
+            conn.execute(
+                f"UPDATE user_settings SET {field} = ? WHERE user_id = ?",
+                (value, user_id)
+            )
+            conn.commit()
+
+    def log_download(
+        self, user_id: int, username: str, url: str, title: str = None,
+        quality: str = None,
+    ) -> int:
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                """INSERT INTO downloads
+                   (user_id, username, url, title, quality, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'downloading', ?)""",
+                (user_id, username, url, title, quality, datetime_now_iso()),
+            )
+            conn.commit()
+            return cursor.lastrowid
+
+    def update_download(self, download_id: int, status: str, file_size: int = 0):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """UPDATE downloads
+                   SET status = ?, file_size = ?, completed_at = ?
+                   WHERE id = ?""",
+                (status, file_size, datetime_now_iso(), download_id),
+            )
+            if status == "completed":
+                row = conn.execute(
+                    "SELECT user_id FROM downloads WHERE id = ?", (download_id,)
+                ).fetchone()
+                if row:
+                    conn.execute(
+                        """UPDATE users SET download_count = download_count + 1
+                           WHERE user_id = ?""",
+                        (row[0],),
+                    )
+            conn.commit()
+
+    def get_stats(self) -> dict:
+        with sqlite3.connect(self.db_path) as conn:
+            total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            total_downloads = conn.execute("SELECT COUNT(*) FROM downloads").fetchone()[0]
+            completed = conn.execute(
+                "SELECT COUNT(*) FROM downloads WHERE status = 'completed'"
+            ).fetchone()[0]
+            total_size = conn.execute(
+                "SELECT COALESCE(SUM(file_size), 0) FROM downloads WHERE status = 'completed'"
+            ).fetchone()[0]
+            return {
+                "total_users": total_users,
+                "total_downloads": total_downloads,
+                "completed_downloads": completed,
+                "total_data_served": total_size,
+            }
+
+def datetime_now_iso() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+# =========================================
+# yt-dlp Video Downloader Engine
+# =========================================
+
+@dataclass
+class VideoInfo:
+    """Video Metadata container."""
+    title: str = "Unknown"
+    duration: int = 0
+    thumbnail: str = ""
+    url: str = ""
+    formats: list = field(default_factory=list)
+    description: str = ""
+    webpage_url: str = ""
+    video_id: str = ""
+
+@dataclass
+class DownloadResult:
+    """Downloader status and result fields."""
+    success: bool
+    file_path: str = ""
+    file_size: int = 0
+    title: str = ""
+    error: str = ""
+
+class VideoDownloader:
+    """Asynchronous wrapper wrapping yt-dlp video acquisition with Anti-Block Headers."""
+
+    def __init__(self, output_dir: str = "./downloads", default_quality: str = "best", proxy: str = None, cookiefile: str = None):
+        self.output_dir = os.path.abspath(output_dir)
+        self.default_quality = default_quality
+        self.proxy = proxy if proxy and proxy.strip() else None
+        self.cookiefile = cookiefile if cookiefile and cookiefile.strip() else None
+        ensure_dir(self.output_dir)
+
+    def _get_base_opts(self) -> dict:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "geo_bypass": True,
+            "socket_timeout": 30,
+            "retries": 3,
+            "fragment_retries": 3,
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Referer": "https://www.hotstar.com/",
+                "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+            }
+        }
+        if self.proxy:
+            opts["proxy"] = self.proxy
+        if self.cookiefile and os.path.exists(self.cookiefile):
+            opts["cookiefile"] = self.cookiefile
+        return opts
+
+    async def get_info(self, url: str) -> Tuple[Optional[VideoInfo], Optional[str]]:
+        """Fetch metadata, returning a tuple of (VideoInfo, OptionalErrorString)."""
+        opts = self._get_base_opts()
+        opts["skip_download"] = True
+
+        def _extract():
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if info is None:
+                        return None, "Extraction returned empty content info."
+
+                    formats = []
+                    for f in info.get("formats", []):
+                        height = f.get("height")
+                        if height and f.get("vcodec") != "none":
+                            label = f"{height}p"
+                            
+                            # Parse bitrates
+                            vbr = f.get("vbr") or 0
+                            abr = f.get("abr") or 0
+                            tbr = f.get("tbr") or (vbr + abr) if (vbr or abr) else 0
+                            bitrate_str = f"~{int(tbr)}kbps" if tbr else "N/A"
+
+                            formats.append({
+                                "format_id": f["format_id"],
+                                "label": label,
+                                "height": height,
+                                "ext": f.get("ext", "mp4"),
+                                "filesize": f.get("filesize") or f.get("filesize_approx", 0),
+                                "bitrate": bitrate_str,
+                                "vcodec": f.get("vcodec", "unknown"),
+                                "acodec": f.get("acodec", "unknown")
+                            })
+
+                    # Deduplicate resolution labels, keeping highest size/quality format
+                    seen = {}
+                    for fmt in sorted(formats, key=lambda x: x.get("filesize", 0), reverse=True):
+                        if fmt["height"] not in seen:
+                            seen[fmt["height"]] = fmt
+                    unique_formats = sorted(seen.values(), key=lambda x: x["height"], reverse=True)
+
+                    v_info = VideoInfo(
+                        title=info.get("title", "Unknown"),
+                        duration=info.get("duration", 0),
+                        thumbnail=info.get("thumbnail", ""),
+                        url=url,
+                        formats=unique_formats,
+                        description=info.get("description", "")[:300],
+                        webpage_url=info.get("webpage_url", url),
+                        video_id=str(info.get("id", f"vid_{int(time.time())}"))
+                    )
+                    return v_info, None
+            except Exception as e:
+                logger.error(f"Metadata acquisition failure for {url}: {e}")
+                return None, str(e)
+
+        return await asyncio.to_thread(_extract)
+
+    async def download(
+        self,
+        url: str,
+        quality: str = "best",
+        format_id: str = None,
+        preferred_lang: str = "auto",
+        progress_hook=None,
+    ) -> DownloadResult:
+        """Download remote video file via yt-dlp."""
+
+        def _download():
+            try:
+                opts = self._get_base_opts()
+                ffmpeg_available = shutil.which("ffmpeg") is not None
+
+                # Format selection logic with Multi-Language Audio support
+                audio_selector = ""
+                if preferred_lang and preferred_lang != "auto":
+                    audio_selector = f"[language={preferred_lang}]"
+
+                if format_id:
+                    if ffmpeg_available:
+                        opts["format"] = f"{format_id}+bestaudio{audio_selector}/bestaudio"
+                    else:
+                        opts["format"] = f"{format_id}/best"
+                elif not ffmpeg_available:
+                    opts["format"] = "best[ext=mp4]/best"
+                    logger.warning("FFmpeg missing. Downloading direct pre-merged video stream.")
+                elif quality == "best":
+                    opts["format"] = f"bestvideo[ext=mp4]+bestaudio{audio_selector}[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
+                elif quality.endswith("p"):
+                    height = quality.replace("p", "")
+                    opts["format"] = (
+                        f"bestvideo[height<={height}][ext=mp4]+bestaudio{audio_selector}[ext=m4a]/"
+                        f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
+                        f"best[height<={height}][ext=mp4]/best"
+                    )
+                else:
+                    opts["format"] = "best[ext=mp4]/best"
+
+                opts["merge_output_format"] = "mp4"
+                opts["outtmpl"] = os.path.join(
+                    self.output_dir, "%(id)s_%(title).50s.%(ext)s"
+                )
+
+                downloaded_file = None
+
+                # Setup progress callbacks
+                hooks = []
+                if progress_hook:
+                    def _yt_progress_bridge(d):
+                        if d["status"] == "downloading":
+                            current = d.get("downloaded_bytes", 0)
+                            total = d.get("total_bytes") or d.get("total_bytes_estimate", 0)
+                            progress_hook(current, total)
+                    hooks.append(_yt_progress_bridge)
+
+                def _finished_hook(d):
+                    nonlocal downloaded_file
+                    if d["status"] == "finished":
+                        downloaded_file = d.get("filename", "")
+                hooks.append(_finished_hook)
+
+                opts["progress_hooks"] = hooks
+
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if info is None:
+                        return DownloadResult(success=False, error="Extraction returned empty content info.")
+
+                    file_path = downloaded_file or ydl.prepare_filename(info)
+                    
+                    # Ensure path resolution is absolute
+                    if file_path:
+                        file_path = os.path.abspath(file_path)
+
+                    # Dynamic Scanner: locate files by scanning output directory for video ID
+                    video_id = info.get("id")
+                    actual_file = None
+                    
+                    if file_path and os.path.exists(file_path):
+                        actual_file = file_path
+                    else:
+                        # Scan output_dir for any finished file containing the video ID
+                        if video_id:
+                            for filename in os.listdir(self.output_dir):
+                                if filename.startswith(str(video_id)) and not filename.endswith(('.part', '.ytdl', '.temp', '.part-Frag0')):
+                                    actual_file = os.path.join(self.output_dir, filename)
+                                    break
+                                    
+                        # Secondary fallback: scan for standard extensions of the prepared filename
+                        if not actual_file and file_path:
+                            base, _ = os.path.splitext(file_path)
+                            for ext in [".mp4", ".mkv", ".webm", ".m4a"]:
+                                candidate = base + ext
+                                if os.path.exists(candidate):
+                                    actual_file = candidate
+                                    break
+
+                    if not actual_file or not os.path.exists(actual_file):
+                        ffmpeg_msg = ""
+                        if not ffmpeg_available:
+                            ffmpeg_msg = " (FFmpeg is missing in Termux! Merging failed. Run: pkg install ffmpeg)"
+                        return DownloadResult(
+                            success=False,
+                            error=f"Output video file path is missing on local drive.{ffmpeg_msg}"
+                        )
+
+                    file_size = os.path.getsize(actual_file)
+                    title = info.get("title", "video")
+
+                    return DownloadResult(
+                        success=True,
+                        file_path=actual_file,
+                        file_size=file_size,
+                        title=title,
+                    )
+
+            except yt_dlp.utils.DownloadError as e:
+                logger.error(f"yt-dlp download failed: {e}")
+                return DownloadResult(success=False, error=str(e))
+            except Exception as e:
+                logger.error(f"Unhandled yt-dlp exception: {e}")
+                return DownloadResult(success=False, error=str(e))
+
+        return await asyncio.to_thread(_download)
+
+def cleanup_file(file_path: str):
+    """Safely delete cached video files from disk."""
+    try:
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)
+            logger.debug(f"Removed cache file: {file_path}")
+    except OSError as e:
+        logger.warning(f"Could not purge temporary download {file_path}: {e}")
+
+
+# =========================================
+# Configurations & Main Setup
+# =========================================
+
+def load_config(path: str = "config.yaml") -> dict:
+    # Auto-resolves correct working paths for config load
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    config_path = os.path.join(script_dir, path)
+    if not os.path.exists(config_path):
+        print(f"CRITICAL ERROR: config.yaml was not found at {config_path}")
+        sys.exit(1)
+    with open(config_path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+config = load_config()
+tg = config["telegram"]
+dl_config = config["download"]
+bot_config = config["bot"]
+
+# Logging Initialization
+setup_logging(
+    level=config.get("logging", {}).get("level", "INFO"),
+    log_file=config.get("logging", {}).get("file", "bot.log"),
+)
+
+# Start Bot Client
+bot = TelegramClient("bot_session", tg["api_id"], tg["api_hash"]).start(
+    bot_token=tg["bot_token"]
+)
+
+# Resolve Cookie File location dynamically
+script_dir = os.path.dirname(os.path.abspath(__file__))
+cookie_setting = dl_config.get("cookiefile", None)
+if cookie_setting:
+    if not os.path.isabs(cookie_setting):
+        cookie_path = os.path.join(script_dir, cookie_setting)
+    else:
+        cookie_path = cookie_setting
+else:
+    cookie_path = None
+
+downloader = VideoDownloader(
+    output_dir=dl_config.get("output_dir", "./downloads"),
+    default_quality=dl_config.get("default_quality", "best"),
+    proxy=dl_config.get("proxy", None),
+    cookiefile=cookie_path,
+)
+
+db = Database()
+
+# Enforce concurrent download limits
+active_downloads: dict[int, int] = {}
+MAX_CONCURRENT = bot_config.get("max_concurrent_downloads", 3)
+
+
+# Permission checks
+def is_admin(user_id: int) -> bool:
+    return user_id in bot_config.get("admin_ids", [])
+
+async def check_user(event) -> bool:
+    user = event.sender
+    user_id = user.id
+    username = user.username or user.first_name or str(user_id)
+    db.add_user(user_id, username)
+    if db.is_banned(user_id):
+        await event.reply("\U0001F6AB You are banned from using this bot.")
+        return False
+    return True
+
+
+# =========================================
+# Command Handling Logic
+# =========================================
+
+@bot.on(events.NewMessage(pattern=r"/start"))
+async def cmd_start(event):
+    if not await check_user(event):
+        return
+
+    welcome = (
+        "\n"
+        "\U0001F3AC **JioHotstar Video Downloader Bot**\n\n"
+        "Send me a JioHotstar link and I will process and download the video for you!\n\n"
+        "**Commands:**\n"
+        "\u2022 `/start` -- Display welcome info\n"
+        "\u2022 `/help` -- Detailed user guide\n"
+        "\u2022 `/setting` -- Manage format preferences & captions\n"
+        "\u2022 `/stats` -- Check operational stats (Admin)\n"
+        "\u2022 `/ban <user_id>` -- Ban a user (Admin)\n"
+        "\u2022 `/unban <user_id>` -- Unban a user (Admin)\n\n"
+        "Send any link directly to start processing! \U0001F680\n"
+    )
+    await event.reply(welcome, parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"/help"))
+async def cmd_help(event):
+    if not await check_user(event):
+        return
+
+    help_text = (
+        "\U0001F4D6 **How to Use This Bot**\n\n"
+        "**1. Basic Download**\n"
+        "Simply send me any JioHotstar link:\n"
+        "`https://www.jiohotstar.com/movies/example/123456`\n\n"
+        "**2. Settings Customization (`/setting`)**\n"
+        "Configure custom formats (MP4/MKV) and switch to premium Scene-Tag caption blocks!\n\n"
+        "**3. Quality Preferences**\n"
+        "Select your preferred resolution buttons with dynamic bitrate & estimated sizes shown automatically.\n\n"
+        "**4. Supported Formats**\n"
+        "\u2022 Movies\n"
+        "\u2022 TV Episodes\n"
+        "\u2022 Sports clips\n"
+        "\u2022 Trailers & Clips\n\n"
+        "**5. Troubleshooting**\n"
+        "\u2022 **\"Could not fetch video info\"** -- Check if cookies.txt is expired.\n"
+    )
+    await event.reply(help_text, parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"/setting"))
+async def cmd_settings(event):
+    if not await check_user(event):
+        return
+    user_id = event.sender_id
+    settings = db.get_user_settings(user_id)
+    
+    text = (
+        "\u2699\ufe0f **User Settings Menu**\n\n"
+        f"\u2022 **Caption Style:** `{settings['caption_style'].upper()}`\n"
+        f"\u2022 **File Format:** `{settings['format_preference'].upper()}`\n"
+        f"\u2022 **Audio Language:** `{settings['audio_language'].upper()}`\n\n"
+        "Click on the buttons below to toggle your configuration:"
+    )
+    
+    buttons = [
+        [
+            Button.inline("Toggle Caption Style", data=b"set|caption"),
+            Button.inline("Toggle File Format", data=b"set|format")
+        ],
+        [
+            Button.inline("Toggle Audio Language", data=b"set|audio_lang")
+        ],
+        [
+            Button.inline("Close Menu", data=b"set|close")
+        ]
+    ]
+    await event.reply(text, buttons=buttons, parse_mode="md")
+
+
+@bot.on(events.CallbackQuery(pattern=rb"set\|(.+)"))
+async def callback_settings(event):
+    user_id = event.sender_id
+    action = event.pattern_match.group(1).decode()
+    
+    if action == "close":
+        await event.edit("\u274c Settings menu closed.")
+        return
+        
+    settings = db.get_user_settings(user_id)
+    
+    if action == "caption":
+        new_val = "standard" if settings["caption_style"] == "stylish" else "stylish"
+        db.update_user_settings(user_id, "caption_style", new_val)
+    elif action == "format":
+        new_val = "mkv" if settings["format_preference"] == "mp4" else "mp4"
+        db.update_user_settings(user_id, "format_preference", new_val)
+    elif action == "audio_lang":
+        languages = ["auto", "hi", "en", "ta", "te", "kn", "ml", "bn"]
+        current_idx = languages.index(settings["audio_language"]) if settings["audio_language"] in languages else 0
+        new_val = languages[(current_idx + 1) % len(languages)]
+        db.update_user_settings(user_id, "audio_language", new_val)
+        
+    # Refresh settings and edit message
+    settings = db.get_user_settings(user_id)
+    text = (
+        "\u2699\ufe0f **User Settings Menu**\n\n"
+        f"\u2022 **Caption Style:** `{settings['caption_style'].upper()}`\n"
+        f"\u2022 **File Format:** `{settings['format_preference'].upper()}`\n"
+        f"\u2022 **Audio Language:** `{settings['audio_language'].upper()}`\n\n"
+        "Click on the buttons below to toggle your configuration:"
+    )
+    
+    buttons = [
+        [
+            Button.inline("Toggle Caption Style", data=b"set|caption"),
+            Button.inline("Toggle File Format", data=b"set|format")
+        ],
+        [
+            Button.inline("Toggle Audio Language", data=b"set|audio_lang")
+        ],
+        [
+            Button.inline("Close Menu", data=b"set|close")
+        ]
+    ]
+    await event.edit(text, buttons=buttons, parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"/stats"))
+async def cmd_stats(event):
+    if not is_admin(event.sender_id):
+        await event.reply("\u26d4 This command is restricted to administrators.")
+        return
+
+    stats = db.get_stats()
+    text = (
+        "\U0001F4CA **Operational Statistics**\n\n"
+        "\U0001F465 Unique Users: **{total_users}**\n"
+        "\U0001F4E5 Received Requests: **{total_downloads}**\n"
+        "\u2705 Delivered Successfully: **{completed_downloads}**\n"
+        "\U0001F4E6 Total Delivered Size: **{data_served}**\n"
+        "\U0001F504 Active Transfers: **{active_transfers}**\n"
+    ).format(
+        total_users=stats['total_users'],
+        total_downloads=stats['total_downloads'],
+        completed_downloads=stats['completed_downloads'],
+        data_served=format_size(stats['total_data_served']),
+        active_transfers=sum(active_downloads.values())
+    )
+    await event.reply(text, parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"/ban\s+(\d+)"))
+async def cmd_ban(event):
+    if not is_admin(event.sender_id):
+        return
+    target = int(event.pattern_match.group(1))
+    db.ban_user(target, ban=True)
+    await event.reply(f"\u2705 User `{target}` is now banned.")
+
+
+@bot.on(events.NewMessage(pattern=r"/unban\s+(\d+)"))
+async def cmd_unban(event):
+    if not is_admin(event.sender_id):
+        return
+    target = int(event.pattern_match.group(1))
+    db.ban_user(target, ban=False)
+    await event.reply(f"\u2705 User `{target}` has been unbanned.")
+
+
+# =========================================
+# Main Link Parser Interaction
+# =========================================
+
+@bot.on(events.NewMessage(func=lambda e: e.is_private and not e.text.startswith("/")))
+async def handle_url(event):
+    if not await check_user(event):
+        return
+
+    urls = extract_urls(event.text)
+    if not urls:
+        await event.reply(
+            "\U0001F517 No valid URLs found. Please send a direct JioHotstar stream link.\n"
+            "Example: `https://www.jiohotstar.com/movies/...`",
+            parse_mode="md",
+        )
+        return
+
+    url = urls[0]
+
+    if not is_valid_url(url, bot_config.get("allowed_domains", [])):
+        await event.reply(
+            "\u274c This URL format is unrecognized.\n"
+            "We only support active links from `jiohotstar.com` and `hotstar.com`.",
+            parse_mode="md",
+        )
+        return
+
+    user_id = event.sender_id
+    current = active_downloads.get(user_id, 0)
+    if current >= MAX_CONCURRENT:
+        await event.reply(
+            f"\u23f3 You have **{current}** pending active downloads. "
+            f"Please wait for your previous items to complete.",
+            parse_mode="md",
+        )
+        return
+
+    status_msg = await event.reply("\U0001F50D Extracting metadata, please wait...")
+
+    # Fetch metadata and parse errors
+    info, extraction_error = await downloader.get_info(url)
+    if info is None:
+        clean_error = strip_ansi(extraction_error or "Extraction Engine Returned None")
+        sanitized_error = re.sub(r'/[^ ]+/', '.../', clean_error)
+        sanitized_error = sanitized_error[:180]
+
+        await status_msg.edit(
+            "\u274c **Could not fetch video info.**\n\n"
+            f"**yt-dlp Response:** `{sanitized_error}`\n\n"
+            "**Possible reasons:**\n"
+            "\u2022 Link might have expired or is broken\n"
+            "\u2022 Video stream is protected by DRM encryption\n"
+            "\u2022 Stream restricts geographic region (Non-India IP address)\n"
+            "\u2022 Stream demands local premium authentication cookies",
+            parse_mode="md",
+        )
+        return
+
+    # Generate quick select buttons containing Bitrates
+    buttons = []
+    for fmt in info.formats[:6]:
+        size_label = format_size(fmt["filesize"]) if fmt["filesize"] else "~"
+        bitrate_lbl = f" | {fmt['bitrate']}" if fmt['bitrate'] != "N/A" else ""
+        label = f"\U0001F4F9 {fmt['label']}{bitrate_lbl} ({size_label})"
+        callback_data = f"dl|{fmt['format_id']}|{fmt['height']}"
+        buttons.append([Button.inline(label, data=callback_data.encode())])
+
+    buttons.append([
+        Button.inline("\U0001F3C6 Best Quality", data=b"dl|best|0"),
+        Button.inline("\U0001F3B5 Audio Only", data=b"dl|audio|0"),
+    ])
+    buttons.append([Button.inline("\u274c Cancel", data=b"dl|cancel|0")])
+
+    duration_lbl = format_duration(info.duration) if info.duration else "N/A"
+    desc_cropped = info.description[:150] + "..." if len(info.description) > 150 else info.description
+
+    # Detailed available formats summary
+    stream_details_text = ""
+    for fmt in info.formats[:5]:
+        size_label = format_size(fmt["filesize"]) if fmt["filesize"] else "N/A"
+        stream_details_text += f"\u2022 **{fmt['label']}**: {fmt['bitrate']} ({fmt['vcodec']}/{fmt['acodec']}) - {size_label}\n"
+
+    info_text = (
+        "\U0001F3AC **{title}**\n\n"
+        "\u23f1 **Duration:** {duration}\n"
+        "\U0001F4CB **Summary:** {description}\n\n"
+        "\U0001F4CA **Available Streams:**\n{streams}\n"
+        "\U0001F447 **Choose a resolution to begin downloading:**"
+    ).format(
+        title=info.title,
+        duration=duration_lbl,
+        description=desc_cropped,
+        streams=stream_details_text or "No stream details found."
+    )
+
+    # Fetch and download actual Hotstar video thumbnail to use as background card
+    thumbnail_path = await download_thumbnail(info.thumbnail, downloader.output_dir, info.video_id)
+
+    menu_msg = None
+    try:
+        if thumbnail_path and os.path.exists(thumbnail_path):
+            menu_msg = await bot.send_file(
+                event.chat_id,
+                file=thumbnail_path,
+                caption=info_text,
+                buttons=buttons,
+                parse_mode="md"
+            )
+            await status_msg.delete()
+        else:
+            await status_msg.edit(info_text, buttons=buttons, parse_mode="md")
+    except Exception as e:
+        logger.error(f"Failed to render interactive image layout: {e}")
+        await status_msg.edit(info_text, buttons=buttons, parse_mode="md")
+
+    # Store state session under the active message containing the buttons
+    target_msg_id = menu_msg.id if menu_msg else status_msg.id
+    if not hasattr(bot, "_pending_urls"):
+        bot._pending_urls = {}
+    bot._pending_urls[target_msg_id] = {
+        "url": url,
+        "info": info,
+        "user_id": user_id,
+        "thumbnail_path": thumbnail_path  # Retained securely on disk until final upload callback completion!
+    }
+
+
+# =========================================
+# Download Processing Callback
+# =========================================
+
+@bot.on(events.CallbackQuery(pattern=rb"dl\|(.+)\|(.+)"))
+async def callback_download(event):
+    user_id = event.sender_id
+    format_id = event.pattern_match.group(1).decode()
+    height = event.pattern_match.group(2).decode()
+
+    if format_id == "cancel":
+        await event.edit("\u274c Operation canceled by user.")
+        return
+
+    msg_id = event.message_id
+    pending = getattr(bot, "_pending_urls", {}).get(msg_id)
+    if not pending:
+        await event.answer("\u26a0 Session has expired. Please send the link again.", alert=True)
+        return
+
+    if pending["user_id"] != user_id:
+        await event.answer("\u26a0 This is not your session download control panel.", alert=True)
+        return
+
+    url = pending["url"]
+    video_info = pending["info"]
+    thumbnail_path = pending.get("thumbnail_path")
+
+    active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
+    settings = db.get_user_settings(user_id)
+
+    quality_label = f"{height}p" if height != "0" else format_id
+    dl_id = db.log_download(
+        user_id=user_id,
+        username=event.sender.username or str(user_id),
+        url=url,
+        title=video_info.title,
+        quality=quality_label,
+    )
+
+    await event.edit(
+        f"\u2b07\ufe0f **Downloading:** {video_info.title}\n"
+        f"\U0001F4CA Target Quality: {quality_label}\n"
+        f"\u23f3 Initializing download stream...",
+        parse_mode="md",
+    )
+
+    start_time = time.time()
+    main_loop = asyncio.get_running_loop()
+
+    try:
+        # Progress callback hook containing the real-time progress bar & video title
+        async def on_progress(current, total, percent):
+            elapsed = time.time() - start_time
+            speed = current / elapsed if elapsed > 0 else 0
+            bar = "\u2588" * (percent // 10) + "\u2591" * (10 - percent // 10)
+            
+            current_str = format_size(current)
+            total_str = format_size(total) if total else "Unknown"
+            speed_str = format_size(int(speed)) + "/s"
+            
+            # Calculate ETA
+            if speed > 0 and total:
+                remaining_bytes = max(0, total - current)
+                eta_secs = int(remaining_bytes / speed)
+                eta_str = format_duration(eta_secs)
+            else:
+                eta_str = "Calculating..."
+
+            try:
+                await event.edit(
+                    f"\u2b07\ufe0f **Downloading Video...**\n"
+                    f"\U0001F3AC Title: **{video_info.title}**\n\n"
+                    f"[{bar}] {percent}%\n"
+                    f"\U0001F4E6 Size: `{current_str}` / `{total_str}` (Real-time)\n"
+                    f"\U0001F680 Speed: `{speed_str}`\n"
+                    f"\u23f1\ufe0f ETA: `{eta_str}`",
+                    parse_mode="md",
+                )
+            except Exception:
+                pass
+
+        progress = ProgressTracker(on_progress, throttle=3.0)
+
+        def threadsafe_progress_bridge(current, total):
+            asyncio.run_coroutine_threadsafe(progress.update(current, total), main_loop)
+
+        # Download with Multi-language Preferences
+        if format_id == "audio":
+            result = await downloader.download(url, quality="audio", preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
+        elif format_id == "best":
+            result = await downloader.download(url, quality="best", preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
+        else:
+            result = await downloader.download(url, format_id=format_id, preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
+
+        if not result.success:
+            db.update_download(dl_id, "failed")
+            await event.edit(
+                f"\u274c **Download failed**\n\n"
+                f"Error: `{result.error}`\n\n"
+                f"Try a different resolution or verify if content holds regional block restrictions.",
+                parse_mode="md",
+            )
+            return
+
+        # Verify size limit boundaries
+        max_size = dl_config.get("max_file_size_mb", 2000) * 1024 * 1024
+        if result.file_size > max_size:
+            cleanup_file(result.file_path)
+            db.update_download(dl_id, "too_large")
+            await event.edit(
+                f"\u274c **File too large** ({format_size(result.file_size)})\n"
+                f"Max permitted limit for bots: {format_size(max_size)}.\n"
+                f"Please request a lower video quality.",
+                parse_mode="md",
+            )
+            return
+
+        # Dynamic Stylish File Renaming & Formatting logic
+        format_ext = settings["format_preference"]
+        stylish_filename = generate_stylish_filename(video_info.title, quality_label, format_ext)
+        stylish_filepath = os.path.join(downloader.output_dir, stylish_filename)
+
+        try:
+            # Rename local file before uploading to Telegram to force standard Scene tagging
+            shutil.move(result.file_path, stylish_filepath)
+            actual_upload_path = stylish_filepath
+        except Exception as e:
+            logger.error(f"Failed to apply stylish filename change: {e}")
+            actual_upload_path = result.file_path
+            stylish_filename = os.path.basename(actual_upload_path)
+
+        await event.edit(
+            f"\U0001F4E4 **Uploading video file to Telegram...**\n"
+            f"\U0001F4E6 File Size: {format_size(result.file_size)}\n"
+            f"\u23f3 Uploading to chat...",
+            parse_mode="md",
+        )
+
+        async def upload_progress(current, total):
+            percent = int((current / total) * 100) if total else 0
+            if percent % 20 == 0:
+                try:
+                    bar = "\u2588" * (percent // 10) + "\u2591" * (10 - percent // 10)
+                    await event.edit(
+                        f"\U0001F4E4 **Uploading to Telegram...**\n\n"
+                        f"[{bar}] {percent}%\n"
+                        f"\U0001F4E6 {format_size(current)} / {format_size(total)}",
+                        parse_mode="md",
+                    )
+                except Exception:
+                    pass
+
+        # Apply settings caption preference style (Displays ONLY the sleek Scene-tag filename if stylish is active)
+        if settings["caption_style"] == "stylish":
+            caption = build_stylish_caption(stylish_filename)
+        else:
+            caption = (
+                f"\U0001F3AC **{video_info.title}**\n"
+                f"\U0001F4CA Resolution: {quality_label}\n"
+                f"\U0001F4E6 Size: {format_size(result.file_size)}"
+            )
+
+        # Upload file directly using high-speed stream integration and embedding the converted, resized JPEG thumbnail!
+        await bot.send_file(
+            event.chat_id,
+            actual_upload_path,
+            caption=caption,
+            parse_mode="md",
+            supports_streaming=True,
+            progress_callback=upload_progress,
+            thumb=thumbnail_path,  # Successfully binds standard resized JPEG cover art directly into Telegram video player
+            attributes=[
+                DocumentAttributeVideo(
+                    duration=video_info.duration or 0,
+                    w=int(height) if height.isdigit() and int(height) > 0 else 1920,
+                    h=int(height) if height.isdigit() and int(height) > 0 else 1080,
+                    supports_streaming=True,
+                )
+            ],
+        )
+
+        elapsed = time.time() - start_time
+        await event.edit(
+            f"\u2705 **Download Complete!**\n\n"
+            f"\U0001F3AC {video_info.title}\n"
+            f"\U0001F4CA Quality: {quality_label}\n"
+            f"\U0001F4E6 Size: {format_size(result.file_size)}\n"
+            f"\u23f1 Time Taken: {format_duration(int(elapsed))}",
+            parse_mode="md",
+        )
+
+        db.update_download(dl_id, "completed", result.file_size)
+
+        # Clean up files only after successful uploads
+        if dl_config.get("cleanup_after_upload", True):
+            cleanup_file(actual_upload_path)
+
+    except Exception as e:
+        logger.exception(f"Exception handling request from user {user_id}")
+        db.update_download(dl_id, "error")
+        await event.edit(
+            f"\u274c **An unexpected error occurred:**\n`{str(e)[:200]}`",
+            parse_mode="md",
+        )
+
+    finally:
+        active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
+        if hasattr(bot, "_pending_urls") and msg_id in bot._pending_urls:
+            del bot._pending_urls[msg_id]
+        if thumbnail_path:
+            cleanup_file(thumbnail_path)
+
+
+# =========================================
+# Entry Execution Block
+# =========================================
+
+async def main():
+    logger.info("=" * 60)
+    logger.info("JioHotstar Downloader Bot is waking up...")
+    logger.info("=" * 60)
+
+    me = await bot.get_me()
+    logger.info(f"Identity validated: @{me.username} (ID: {me.id})")
+    logger.info("Listening for incoming request strings...")
+
+    await bot.run_until_disconnected()
+
+
+if __name__ == "__main__":
+    with bot:
+        bot.loop.run_until_complete(main())
