@@ -10,6 +10,7 @@ import base64
 import ipaddress
 import tempfile
 from pathlib import Path
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
@@ -271,6 +272,20 @@ class Database:
                     audio_language TEXT DEFAULT 'auto'
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS paid_users (
+                    user_id INTEGER PRIMARY KEY,
+                    expires_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily_usage (
+                    user_id INTEGER NOT NULL,
+                    usage_date TEXT NOT NULL,
+                    task_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (user_id, usage_date)
+                )
+            """)
             conn.commit()
         logger.info("Database initialized successfully.")
 
@@ -297,6 +312,43 @@ class Database:
                 (int(ban), user_id),
             )
             conn.commit()
+
+    def add_paid(self, user_id: int, days: int):
+        expires = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT OR REPLACE INTO paid_users(user_id, expires_at) VALUES (?, ?)", (user_id, expires))
+            conn.commit()
+        return expires
+
+    def is_paid(self, user_id: int) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT expires_at FROM paid_users WHERE user_id=?", (user_id,)).fetchone()
+            if not row:
+                return False
+            try:
+                expires = datetime.fromisoformat(row[0])
+                if expires > datetime.now(timezone.utc):
+                    return True
+            except ValueError:
+                pass
+            conn.execute("DELETE FROM paid_users WHERE user_id=?", (user_id,))
+            conn.commit()
+            return False
+
+    def reserve_daily_tasks(self, user_id: int, count: int, limit: int = 2) -> tuple[bool, int]:
+        today = datetime.now(timezone.utc).date().isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT task_count FROM daily_usage WHERE user_id=? AND usage_date=?", (user_id, today)).fetchone()
+            used = int(row[0]) if row else 0
+            if used + count > limit:
+                return False, max(0, limit - used)
+            conn.execute("INSERT INTO daily_usage(user_id, usage_date, task_count) VALUES(?,?,?) ON CONFLICT(user_id, usage_date) DO UPDATE SET task_count=task_count+excluded.task_count", (user_id, today, count))
+            conn.commit()
+            return True, max(0, limit - used - count)
+
+    def all_user_ids(self) -> list[int]:
+        with sqlite3.connect(self.db_path) as conn:
+            return [int(row[0]) for row in conn.execute("SELECT user_id FROM users").fetchall()]
 
     def get_user_settings(self, user_id: int) -> dict:
         with sqlite3.connect(self.db_path) as conn:
@@ -819,17 +871,53 @@ MAX_CONCURRENT = bot_config.get("max_concurrent_downloads", 3)
 
 
 # Permission checks
-def is_admin(user_id: int) -> bool:
-    return user_id in bot_config.get("admin_ids", [])
+OWNER_ID = int(bot_config.get("owner_id") or os.getenv("OWNER_ID") or 0)
+ADMIN_IDS = {int(x) for x in (bot_config.get("admin_ids") or [])}
+REQUIRED_CHANNELS = bot_config.get("required_channels") or ["@Shitijbrobots", "@ShitijRips"]
+FREE_DAILY_TASKS = int(bot_config.get("free_daily_tasks", 2))
 
-async def check_user(event) -> bool:
-    user = event.sender
+
+def is_owner(user_id: int) -> bool:
+    return bool(OWNER_ID and int(user_id) == OWNER_ID)
+
+
+def is_admin(user_id: int) -> bool:
+    return is_owner(user_id) or int(user_id) in ADMIN_IDS
+
+
+def has_unlimited_access(user_id: int) -> bool:
+    return is_admin(user_id) or db.is_paid(user_id)
+
+
+async def is_member_of_required_channels(user_id: int) -> bool:
+    for channel in REQUIRED_CHANNELS:
+        try:
+            entity = await bot.get_entity(channel)
+            await bot.get_permissions(entity, user_id)
+        except Exception:
+            return False
+    return True
+
+
+async def check_user(event, require_membership: bool = True) -> bool:
+    user = await event.get_sender()
+    if not user:
+        return False
     user_id = user.id
     username = user.username or user.first_name or str(user_id)
     db.add_user(user_id, username)
     if db.is_banned(user_id):
-        await event.reply("\U0001F6AB You are banned from using this bot.")
+        await event.reply("🚫 You are banned from using this bot.")
         return False
+    if require_membership and not is_admin(user_id):
+        if not await is_member_of_required_channels(user_id):
+            await event.reply(
+                "🔒 **You haven't subscribed yet.**\n\n"
+                "Join both channels first, then send /start again:\n"
+                "• https://t.me/Shitijbrobots\n• https://t.me/ShitijRips\n\n"
+                "Check /plan and contact the owner to get a subscription.", parse_mode="md"
+            )
+            return False
     return True
 
 
@@ -890,6 +978,40 @@ async def cmd_plan(event):
         "For current pricing and subscription details, DM @Shitijbro.",
         parse_mode="md",
     )
+
+
+@bot.on(events.NewMessage(pattern=r"/addpaid\s+(\d+)\s+(\d+)"))
+async def cmd_addpaid(event):
+    if not is_admin(event.sender_id):
+        return await event.reply("⛔ Admin only.")
+    target, days = map(int, event.pattern_match.groups())
+    if days < 1 or days > 36500:
+        return await event.reply("Usage: /addpaid USER_ID DAYS (1–36500)")
+    expiry = db.add_paid(target, days)
+    await event.reply(f"✅ Paid access enabled for `{target}` for {days} days.\nExpires: `{expiry}`", parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"/broadcast(?:\s+([\s\S]+))?$"))
+async def cmd_broadcast(event):
+    if not is_admin(event.sender_id):
+        return await event.reply("⛔ Admin only.")
+    message = event.pattern_match.group(1)
+    if not message and event.is_reply:
+        replied = await event.get_reply_message()
+        message = replied.message or ""
+    if not message:
+        return await event.reply("Reply to a message or use /broadcast Your message")
+    ids = db.all_user_ids()
+    sent = failed = 0
+    status = await event.reply(f"📣 Broadcasting to {len(ids)} users...")
+    for uid in ids:
+        try:
+            await bot.send_message(uid, message)
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await status.edit(f"✅ Broadcast complete. Sent: {sent} | Failed: {failed}")
 
 
 @bot.on(events.NewMessage(pattern=r"/setting"))
@@ -1035,6 +1157,15 @@ async def handle_url(event):
     if active_downloads.get(user_id, 0) + len(urls) > MAX_CONCURRENT:
         await event.reply(f"⏳ Your active-session limit is {MAX_CONCURRENT}. Please send fewer links or wait.")
         return
+    if not has_unlimited_access(user_id):
+        allowed, remaining = db.reserve_daily_tasks(user_id, len(urls), FREE_DAILY_TASKS)
+        if not allowed:
+            await event.reply(
+                "🔒 **You haven't subscribed yet.**\n\n"
+                "Your 2 free tasks for today are used. Check /plan and contact the owner to get a subscription.",
+                parse_mode="md"
+            )
+            return
     if len(urls) > 1:
         await event.reply(f"🎖️ Multi-link request received: **{len(urls)} links**. Preparing separate download menus.", parse_mode="md")
     for i, url in enumerate(urls, 1):
