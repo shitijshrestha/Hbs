@@ -9,7 +9,6 @@ import asyncio
 import base64
 import ipaddress
 import tempfile
-import uuid
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
@@ -213,13 +212,25 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
     codec = "AAC" if res == "AUDIO" else "AAC2.0.H.264"
     ext = (extension or "mp4").lstrip(".")
 
-    if source == "SONYLIV":
-        # The extractor title already contains the real SxxExx marker for episodes.
-        # Promos retain their actual title; no fake episode number is added.
-        return f"{clean(title)}.{clean(res)}.SONYLIV.WEB-DL.{codec}-Shitij.{ext}"
-
-    series, season, episode, episode_title = parse_episode_details(title)
-    return f"{clean(series)}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
+    # Use one consistent filename pattern for every supported website:
+    # Title.Resolution.Website.WEB-DL.Codec-Shitij.extension
+    # Keep the extractor's actual title intact, including episode markers or Promo.
+    source_labels = {
+        "SONYLIV": "Sonyliv",
+        "JH": "JioHotstar",
+        "YOUTUBE": "YouTube",
+        "INSTAGRAM": "Instagram",
+        "GDRIVE": "GDrive",
+        "GOFILE": "Gofile",
+        "TELEGRAM": "Telegram",
+        "DAILYMOTION": "Dailymotion",
+        "BILIBILI": "Bilibili",
+        "VIMEO": "Vimeo",
+        "HLS": "HLS",
+        "WEB": "WEB",
+    }
+    source_label = source_labels.get(source, source.title())
+    return f"{clean(title)}.{clean(res)}.{source_label}.WEB-DL.{codec}-Shitij.{ext}"
 
 
 def build_stylish_caption(filename: str) -> str:
@@ -276,15 +287,6 @@ def build_full_caption(title: str, quality: str, size: int, elapsed: float, url:
 def ensure_dir(path: str):
     """Create directory if it doesn't exist."""
     os.makedirs(path, exist_ok=True)
-
-
-def unique_output_path(directory: str, filename: str) -> str:
-    """Return a destination path that never overwrites an existing download."""
-    stem, suffix = os.path.splitext(filename)
-    candidate = os.path.join(directory, filename)
-    if not os.path.exists(candidate):
-        return candidate
-    return os.path.join(directory, f"{stem}.{uuid.uuid4().hex[:8]}{suffix}")
 
 def strip_ansi(text: str) -> str:
     """Strip ANSI color/escape codes from text."""
@@ -804,18 +806,12 @@ class VideoDownloader:
                                 "filesize": f.get("filesize") or f.get("filesize_approx", 0),
                                 "bitrate": bitrate_str,
                                 "vcodec": f.get("vcodec", "unknown"),
-                                "acodec": f.get("acodec", "unknown"),
-                                "has_audio": f.get("acodec") not in (None, "none")
+                                "acodec": f.get("acodec", "unknown")
                             })
 
-                    # Deduplicate resolution labels, preferring a larger stream and,
-                    # on ties, a stream that already contains its audio track.
+                    # Deduplicate resolution labels, keeping highest size/quality format
                     seen = {}
-                    for fmt in sorted(
-                        formats,
-                        key=lambda x: (x.get("filesize", 0) or 0, bool(x.get("has_audio"))),
-                        reverse=True,
-                    ):
+                    for fmt in sorted(formats, key=lambda x: x.get("filesize", 0), reverse=True):
                         if fmt["height"] not in seen:
                             seen[fmt["height"]] = fmt
                     unique_formats = sorted(seen.values(), key=lambda x: x["height"], reverse=True)
@@ -850,8 +846,6 @@ class VideoDownloader:
         preferred_lang: str = "auto",
         progress_hook=None,
         record_duration: int = None,
-        format_has_audio: bool = False,
-        preferred_format: str = "mp4",
     ) -> DownloadResult:
         """Download remote video via yt-dlp or an accessible Telegram post."""
         tg_link = parse_telegram_message_url(url)
@@ -901,20 +895,10 @@ class VideoDownloader:
                             "preferredquality": "192",
                         }]
                 elif format_id:
-                    if format_has_audio:
-                        # A muxed format already has sound; adding bestaudio again
-                        # can make yt-dlp reject the format or create duplicate tracks.
-                        opts["format"] = format_id
-                    elif ffmpeg_available:
-                        # Separate video-only streams need one matching audio stream.
-                        opts["format"] = (
-                            f"{format_id}+bestaudio{audio_selector}/"
-                            f"{format_id}+bestaudio/best"
-                        )
+                    if ffmpeg_available:
+                        opts["format"] = f"{format_id}+bestaudio{audio_selector}/bestaudio"
                     else:
-                        # Without FFmpeg, prefer a directly playable stream rather
-                        # than returning a silent video-only stream.
-                        opts["format"] = f"best[height<={quality.replace('p', '')}][ext=mp4]/best[ext=mp4]/best" if quality.endswith("p") else "best[ext=mp4]/best"
+                        opts["format"] = f"{format_id}/best"
                 elif not ffmpeg_available:
                     opts["format"] = "best[ext=mp4]/best"
                     logger.warning("FFmpeg missing. Downloading direct pre-merged video stream.")
@@ -930,13 +914,9 @@ class VideoDownloader:
                 else:
                     opts["format"] = "best[ext=mp4]/best"
 
-                selected_container = "mkv" if str(preferred_format).lower() == "mkv" else "mp4"
-                opts["merge_output_format"] = selected_container
-                # Isolate each job so simultaneous downloads of the same URL do
-                # not overwrite one another or pick up stale files from a prior run.
-                download_token = uuid.uuid4().hex[:12]
+                opts["merge_output_format"] = "mp4"
                 opts["outtmpl"] = os.path.join(
-                    self.output_dir, f"{download_token}_%(id)s_%(title).50s.%(ext)s"
+                    self.output_dir, "%(id)s_%(title).50s.%(ext)s"
                 )
 
                 downloaded_file = None
@@ -964,28 +944,34 @@ class VideoDownloader:
                     if info is None:
                         return DownloadResult(success=False, error="Extraction returned empty content info.")
 
-                    # yt-dlp may change the filename during FFmpeg post-processing.
-                    # Prefer its final filepath, then search only this job's token.
-                    file_path = info.get("filepath") or info.get("_filename") or downloaded_file or ydl.prepare_filename(info)
+                    file_path = downloaded_file or ydl.prepare_filename(info)
+                    
+                    # Ensure path resolution is absolute
                     if file_path:
                         file_path = os.path.abspath(file_path)
 
-                    actual_file = file_path if file_path and os.path.isfile(file_path) else None
-                    if not actual_file:
-                        candidates = []
-                        try:
+                    # Dynamic Scanner: locate files by scanning output directory for video ID
+                    video_id = info.get("id")
+                    actual_file = None
+                    
+                    if file_path and os.path.exists(file_path):
+                        actual_file = file_path
+                    else:
+                        # Scan output_dir for any finished file containing the video ID
+                        if video_id:
                             for filename in os.listdir(self.output_dir):
-                                full_path = os.path.join(self.output_dir, filename)
-                                if (filename.startswith(download_token + "_")
-                                        and os.path.isfile(full_path)
-                                        and not filename.endswith((".part", ".ytdl", ".temp", ".part-Frag0"))):
-                                    candidates.append(full_path)
-                        except OSError:
-                            candidates = []
-                        if candidates:
-                            # After extract_info(download=True) returns, the merged
-                            # output is normally the largest completed job file.
-                            actual_file = max(candidates, key=lambda item: os.path.getsize(item))
+                                if filename.startswith(str(video_id)) and not filename.endswith(('.part', '.ytdl', '.temp', '.part-Frag0')):
+                                    actual_file = os.path.join(self.output_dir, filename)
+                                    break
+                                    
+                        # Secondary fallback: scan for standard extensions of the prepared filename
+                        if not actual_file and file_path:
+                            base, _ = os.path.splitext(file_path)
+                            for ext in [".mp4", ".mkv", ".webm", ".m4a", ".mp3"]:
+                                candidate = base + ext
+                                if os.path.exists(candidate):
+                                    actual_file = candidate
+                                    break
 
                     if not actual_file or not os.path.exists(actual_file):
                         ffmpeg_msg = ""
@@ -1435,7 +1421,7 @@ async def record_video(event):
         db_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), url, title, f"record-{seconds}s")
         await status.edit(f"🎥 **Recording:** {title}\n⏱ Requested duration: `{duration_text}`\n⬇️ Downloading authorized video segment...", parse_mode="md")
         record_started = time.time()
-        result = await downloader.download(url, quality="best", preferred_lang=settings.get("audio_language", "auto"), record_duration=seconds, preferred_format=settings.get("format_preference", "mp4"))
+        result = await downloader.download(url, quality="best", preferred_lang=settings.get("audio_language", "auto"), record_duration=seconds)
         if not result.success or not result.file_path or not os.path.isfile(result.file_path):
             db.update_download(db_id, "failed")
             await status.edit(f"❌ Recording failed: `{strip_ansi(str(result.error or 'No output file'))[:220]}`", parse_mode="md")
@@ -1451,7 +1437,10 @@ async def record_video(event):
         ext = os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
         # Keep the exact same release-style filename used by normal and batch downloads.
         safe_name = generate_stylish_filename(title, "best", ext, url=url)
-        target_path = unique_output_path(downloader.output_dir, safe_name)
+        target_path = os.path.join(downloader.output_dir, safe_name)
+        if os.path.exists(target_path):
+            stem, suffix = os.path.splitext(safe_name)
+            target_path = os.path.join(downloader.output_dir, f"{stem}.{int(time.time())}{suffix}")
         try:
             shutil.move(result.file_path, target_path)
         except Exception:
@@ -1664,7 +1653,7 @@ async def process_batch_queue(event, url, entries, quality, status):
                 extension = os.path.splitext(result.file_path)[1].lstrip(".") or settings.get("format_preference", "mp4") or "mp4"
                 actual_quality = selected_quality if selected_quality != "best" else (f"{info.height}p" if info.height else "best")
                 filename = generate_stylish_filename(info.title, actual_quality, extension, url=item_url)
-                target_path = unique_output_path(downloader.output_dir, filename)
+                target_path = os.path.join(downloader.output_dir, filename)
                 try:
                     shutil.move(result.file_path, target_path)
                 except Exception:
@@ -1972,22 +1961,11 @@ async def callback_download(event):
 
         # Download with Multi-language Preferences
         if format_id == "audio":
-            result = await downloader.download(url, quality="audio", preferred_lang=settings["audio_language"], preferred_format=settings.get("format_preference", "mp4"), progress_hook=threadsafe_progress_bridge)
+            result = await downloader.download(url, quality="audio", preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
         elif format_id == "best":
-            result = await downloader.download(url, quality="best", preferred_lang=settings["audio_language"], preferred_format=settings.get("format_preference", "mp4"), progress_hook=threadsafe_progress_bridge)
+            result = await downloader.download(url, quality="best", preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
         else:
-            selected_format = next(
-                (fmt for fmt in video_info.formats if str(fmt.get("format_id")) == format_id),
-                {},
-            )
-            result = await downloader.download(
-                url,
-                format_id=format_id,
-                format_has_audio=bool(selected_format.get("has_audio", selected_format.get("acodec") not in (None, "none"))),
-                preferred_lang=settings["audio_language"],
-                preferred_format=settings.get("format_preference", "mp4"),
-                progress_hook=threadsafe_progress_bridge,
-            )
+            result = await downloader.download(url, format_id=format_id, preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
 
         if not result.success:
             db.update_download(dl_id, "failed")
@@ -2017,9 +1995,9 @@ async def callback_download(event):
             return
 
         # Dynamic Stylish File Renaming & Formatting logic
-        format_ext = os.path.splitext(result.file_path)[1].lstrip(".") or settings.get("format_preference", "mp4")
+        format_ext = settings["format_preference"]
         stylish_filename = generate_stylish_filename(video_info.title, quality_label, format_ext, url=url)
-        stylish_filepath = unique_output_path(downloader.output_dir, stylish_filename)
+        stylish_filepath = os.path.join(downloader.output_dir, stylish_filename)
 
         try:
             # Rename local file before uploading to Telegram to force standard Scene tagging
