@@ -502,8 +502,11 @@ class VideoDownloader:
             "noplaylist": True,
             "geo_bypass": True,
             "socket_timeout": 30,
-            "retries": 3,
-            "fragment_retries": 3,
+            "retries": 8,
+            "fragment_retries": 8,
+            "extractor_retries": 5,
+            "file_access_retries": 3,
+            "ignoreerrors": False,
             "http_headers": {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
@@ -556,9 +559,14 @@ class VideoDownloader:
             if selected_cookie:
                 break
 
+        # Explicit environment path is useful on hosted servers where the cookie
+        # file is mounted outside the project directory.
+        env_cookie = os.getenv("YTDLP_COOKIEFILE")
+        if env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
+            selected_cookie = os.path.abspath(os.path.expanduser(env_cookie))
         if selected_cookie:
             opts["cookiefile"] = selected_cookie
-            logger.info("Using %s cookies from: %s", (cookie_names[0].split("_")[0]), selected_cookie)
+            logger.info("Using cookies file: %s", selected_cookie)
         elif self.cookiefile and os.path.isfile(self.cookiefile):
             opts["cookiefile"] = self.cookiefile
         else:
@@ -672,6 +680,7 @@ class VideoDownloader:
         format_id: str = None,
         preferred_lang: str = "auto",
         progress_hook=None,
+        record_duration: int = None,
     ) -> DownloadResult:
         """Download remote video via yt-dlp or an accessible Telegram post."""
         tg_link = parse_telegram_message_url(url)
@@ -698,6 +707,14 @@ class VideoDownloader:
             try:
                 opts = self._get_base_opts(url)
                 ffmpeg_available = shutil.which("ffmpeg") is not None
+                if record_duration is not None:
+                    if not ffmpeg_available:
+                        return DownloadResult(success=False, error="FFmpeg is required for duration-limited recording. Install FFmpeg first.")
+                    if record_duration < 1 or record_duration > 3600:
+                        return DownloadResult(success=False, error="Recording duration must be between 1 and 3600 seconds.")
+                    # Capture only the requested opening segment of an accessible, authorized VOD.
+                    opts["download_ranges"] = lambda info, ydl: [{"start_time": 0, "end_time": record_duration}]
+                    opts["force_keyframes_at_cuts"] = True
 
                 # Format selection logic with Multi-Language Audio support
                 audio_selector = ""
@@ -1007,7 +1024,8 @@ async def cmd_help(event):
     await event.reply(
         "📖 **ALLU OTT Downloader Help**\n\n"
         "Send one or more HTTP/HTTPS video links, then choose a quality.\n"
-        "Use `/batch PLAYLIST_URL` for authorized playlists (one-by-one, best available quality).\n\n"
+        "Use `/batch PLAYLIST_URL` for authorized playlists (one-by-one, best available quality).\n"
+        "Use `/record URL 00:00:10 Title` to save the first 10 seconds of an authorized video.\n\n"
         "Sources include Hotstar, YouTube, Instagram, Google Drive, Gofile, "
         "Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
         "websites supported by yt-dlp.\n\n"
@@ -1185,6 +1203,101 @@ async def cmd_unban(event):
 
 
 # =========================================
+# Duration-limited recording command
+# =========================================
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/record(?:@\w+)?\s+(https?://\S+)\s+(\d{1,2}:\d{2}:\d{2}|\d{1,2}:\d{2}|\d+)\s+(.+?)\s*$"))
+async def record_video(event):
+    """Save the first requested duration of an accessible, authorized video and upload it as a Telegram video."""
+    if not await check_user(event):
+        return
+    url = event.pattern_match.group(1).strip()
+    duration_text = event.pattern_match.group(2).strip()
+    title = event.pattern_match.group(3).strip()[:120]
+    if not is_valid_url(url, bot_config.get("allowed_domains", [])):
+        await event.reply("❌ Please provide a valid public HTTP(S) URL.")
+        return
+    try:
+        parts = [int(x) for x in duration_text.split(":")]
+        if len(parts) == 3:
+            seconds = parts[0] * 3600 + parts[1] * 60 + parts[2]
+        elif len(parts) == 2:
+            seconds = parts[0] * 60 + parts[1]
+        else:
+            seconds = parts[0]
+        if seconds < 1 or seconds > 3600:
+            raise ValueError
+    except ValueError:
+        await event.reply("❌ Duration must be 1–3600 seconds, e.g. `00:00:10`.", parse_mode="md")
+        return
+
+    user_id = event.sender_id
+    if active_downloads.get(user_id, 0) >= MAX_CONCURRENT:
+        await event.reply("⏳ Your active-session limit is reached. Please wait.")
+        return
+    if not has_unlimited_access(user_id):
+        allowed, remaining = db.reserve_daily_tasks(user_id, 1, FREE_DAILY_TASKS)
+        if not allowed:
+            await event.reply("🔒 Daily free task limit reached. Check /plan for subscription.")
+            return
+
+    status = await event.reply(f"🎥 **Recording segment:** {title}\n⏱ Duration: `{duration_text}`\n🔎 Extracting metadata...", parse_mode="md")
+    active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
+    thumb_path = None
+    result = None
+    try:
+        info, error = await downloader.get_info(url)
+        if not info:
+            await status.edit(f"❌ Could not read video metadata: `{strip_ansi(str(error))[:220]}`", parse_mode="md")
+            return
+        thumb_path = await download_thumbnail(info.thumbnail, downloader.output_dir, f"record_{info.video_id or user_id}")
+        settings = db.get_user_settings(user_id)
+        db_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), url, title, f"record-{seconds}s")
+        await status.edit(f"🎥 **Recording:** {title}\n⏱ Requested duration: `{duration_text}`\n⬇️ Downloading authorized video segment...", parse_mode="md")
+        result = await downloader.download(url, quality="best", preferred_lang=settings.get("audio_language", "auto"), record_duration=seconds)
+        if not result.success or not result.file_path or not os.path.isfile(result.file_path):
+            db.update_download(db_id, "failed")
+            await status.edit(f"❌ Recording failed: `{strip_ansi(str(result.error or 'No output file'))[:220]}`", parse_mode="md")
+            return
+        max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
+        if result.file_size > max_size:
+            cleanup_file(result.file_path)
+            db.update_download(db_id, "too_large")
+            await status.edit("❌ Recorded file exceeds the configured Telegram upload size limit.")
+            return
+        ext = os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
+        safe_name = generate_stylish_filename(title, "best", ext, url=url)
+        target_path = os.path.join(downloader.output_dir, f"record_{user_id}_{int(time.time())}_{safe_name}")
+        try:
+            shutil.move(result.file_path, target_path)
+        except Exception:
+            target_path = result.file_path
+        actual_duration = min(seconds, int(info.duration or seconds)) if info.duration else seconds
+        caption = (build_stylish_caption(os.path.basename(target_path)) if settings.get("caption_style") == "stylish" else
+                   f"🎬 **{title}**\n🌐 Source: {get_source_tag(url)}\n⏱ Recorded: `{duration_text}`\n📦 Size: {format_size(result.file_size)}")
+        attrs = [DocumentAttributeVideo(duration=max(1, actual_duration), w=max(1, int(info.width or 1920)), h=max(1, int(info.height or 1080)), supports_streaming=True)]
+        await status.edit("📤 **Uploading recorded video with thumbnail...**", parse_mode="md")
+        await bot.send_file(event.chat_id, target_path, caption=caption, parse_mode="md", supports_streaming=True, thumb=thumb_path, attributes=attrs)
+        dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
+        if dump_channel_id and int(dump_channel_id) != int(event.chat_id):
+            try:
+                await bot.send_file(int(dump_channel_id), target_path, caption=caption, parse_mode="md", supports_streaming=True, thumb=thumb_path, attributes=attrs)
+            except Exception:
+                logger.exception("Record dump-channel upload failed")
+        db.update_download(db_id, "completed", result.file_size)
+        await status.edit(f"✅ **Recording uploaded!**\n🎬 {title}\n⏱ Duration: `{duration_text}`\n📦 Size: {format_size(result.file_size)}", parse_mode="md")
+        if dl_config.get("cleanup_after_upload", True):
+            cleanup_file(target_path)
+    except Exception as exc:
+        logger.exception("Record command failed")
+        await status.edit(f"❌ Record failed: `{strip_ansi(str(exc))[:220]}`", parse_mode="md")
+    finally:
+        if thumb_path:
+            cleanup_file(thumb_path)
+        active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
+
+
+# =========================================
 # Main Link Parser Interaction
 # =========================================
 
@@ -1213,7 +1326,14 @@ async def batch_playlist(event):
 
     def _extract_playlist():
         opts = downloader._get_base_opts(url)
-        opts.update({"noplaylist": False, "extract_flat": "in_playlist", "skip_download": True})
+        opts.update({
+            "noplaylist": False,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "ignoreerrors": True,
+            "lazy_playlist": False,
+            "extractor_retries": 5,
+        })
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not info:
@@ -1226,13 +1346,19 @@ async def batch_playlist(event):
         for entry in entries:
             if not entry:
                 continue
-            entry_url = entry.get("webpage_url") or entry.get("url")
+            entry_url = entry.get("webpage_url") or entry.get("original_url") or entry.get("url")
             if entry_url and not str(entry_url).startswith(("http://", "https://")):
-                ie_key = entry.get("ie_key") or ""
-                if ie_key.lower() in ("youtube", "youtubeplaylist"):
-                    entry_url = "https://www.youtube.com/watch?v=" + str(entry_url)
+                ie_key = (entry.get("ie_key") or entry.get("extractor_key") or "").lower()
+                entry_id = entry.get("id") or entry_url
+                if "youtube" in ie_key or "youtube" in str(entry.get("url", "")).lower():
+                    entry_url = "https://www.youtube.com/watch?v=" + str(entry_id)
+                elif str(entry_url).startswith("//"):
+                    entry_url = "https:" + str(entry_url)
                 else:
-                    continue
+                    # Flat extractors sometimes expose a relative URL. Resolve it
+                    # against the playlist page rather than dropping the entry.
+                    from urllib.parse import urljoin
+                    entry_url = urljoin(url, str(entry_url))
             if entry_url:
                 results.append((str(entry_url), str(entry.get("title") or "Video")))
             if len(results) >= max_items:
@@ -1243,7 +1369,20 @@ async def batch_playlist(event):
         entries, extract_error = await asyncio.to_thread(_extract_playlist)
     except Exception as exc:
         logger.exception("Playlist extraction failed")
-        await status.edit(f"❌ **Playlist could not be read.**\n`{strip_ansi(str(exc))[:220]}`", parse_mode="md")
+        raw_error = strip_ansi(str(exc))[:350]
+        low_error = raw_error.lower()
+        if "unsupported url" in low_error:
+            hint = ("This page is not supported by yt-dlp. A normal webpage URL is not always a playlist; "
+                    "the site needs a supported extractor. This bot will not scrape protected/copyrighted OTT pages.")
+        elif "sign in to confirm" in low_error or "not a bot" in low_error:
+            hint = ("YouTube requires a fresh Netscape-format youtube_cookies.txt from your own logged-in browser. "
+                    "Put it in the configured cookies folder, restart the bot, and update yt-dlp. Cookies do not bypass DRM or access restrictions.")
+        else:
+            hint = "Check the playlist URL, update yt-dlp, and confirm the site permits downloading."
+        await status.edit(
+            f"❌ **Playlist could not be read.**\n`{raw_error}`\n\n💡 {hint}",
+            parse_mode="md",
+        )
         return
 
     if extract_error or not entries:
