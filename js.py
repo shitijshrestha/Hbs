@@ -201,6 +201,13 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
     def clean(value):
         value = re.sub(r"[\s\-_.,():'\[\]]+", ".", str(value or "Unknown"))
         return re.sub(r"[^A-Za-z0-9.]+", ".", value).strip(".") or "Unknown"
+
+    def clean_series(value):
+        # Keep the requested show-name separator as a visible release-style "-".
+        parts = re.split(r"\s+-\s+", str(value or "Unknown"), maxsplit=1)
+        if len(parts) == 2:
+            return f"{clean(parts[0])}.-.{clean(parts[1])}"
+        return clean(value)
     res = str(resolution or "best")
     if res == "best": res = "1080p"
     if res == "audio": res = "AUDIO"
@@ -214,9 +221,10 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
         r"(?i)(?:\bS\d{1,2}\s*E\d{1,3}\b|\bSeason\s*\d+\s+Episode\s*\d+\b|\b\d{1,2}x\d{1,3}\b)",
         title or "",
     ):
-        return f"{clean(title)}.{clean(res)}.Sonyliv.WEB-DL.{codec}-Shitij.{ext}"
+        return f"{clean(title)}.{clean(res)}.SONYLIV.WEB-DL.{codec}-Shitij.{ext}"
 
-    return f"{clean(series)}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
+    series_name = clean_series(series) if source == "SONYLIV" else clean(series)
+    return f"{series_name}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
 
 
 def build_stylish_caption(filename: str) -> str:
@@ -230,7 +238,7 @@ def build_full_caption(title: str, quality: str, size: int, elapsed: float, url:
         return (f"🎬 {title}\n"
                 f"📊 Quality: {quality}\n"
                 f"📦 Size: {format_size(size)}\n"
-                f"Ott/website :- Sonyliv")
+                f"Ott/website :- SONYLIV")
     series, season, episode, episode_title = parse_episode_details(title)
     return (f"🎬 **Serial Name:** {series}\n"
             f"📺 **Episode Title:** {episode_title}\n"
@@ -625,6 +633,9 @@ class VideoDownloader:
             "fragment_retries": 8,
             "extractor_retries": 5,
             "file_access_retries": 3,
+            "concurrent_fragment_downloads": 8,
+            "buffersize": 1024 * 1024,
+            "http_chunk_size": 10 * 1024 * 1024,
             "ignoreerrors": False,
             "http_headers": {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
