@@ -151,8 +151,52 @@ def parse_episode_details(title: str):
     return series or "Unknown Serial", season, episode, ep_title
 
 
+def normalize_media_title(title: str, url: str = "", metadata: dict = None) -> str:
+    """Build a stable Series SxxExx Episode Title from extractor metadata and SonyLIV URL slugs."""
+    metadata = metadata or {}
+    raw_title = str(title or metadata.get("title") or "Video").strip()
+    series = (metadata.get("series") or metadata.get("series_title") or
+              metadata.get("show") or metadata.get("show_name"))
+    season = metadata.get("season_number") or metadata.get("season")
+    episode = metadata.get("episode_number") or metadata.get("episode_num")
+    episode_title = metadata.get("episode") or raw_title
+    # Some extractors expose episode as a numeric field and title separately.
+    if isinstance(episode_title, (int, float)):
+        episode_title = raw_title
+    # SonyLIV promo/movie pages often have no season or episode metadata.
+    # Never manufacture S01E01 (or infer an episode from a numeric URL ID).
+    if "sonyliv.com" in (url or "").lower():
+        has_explicit_episode = bool(
+            season and episode or re.search(
+                r"(?i)(?:\bS\d{1,2}\s*E\d{1,3}\b|\bSeason\s*\d+\s+Episode\s*\d+\b|\b\d{1,2}x\d{1,3}\b)",
+                raw_title,
+            )
+        )
+        if not has_explicit_episode:
+            return raw_title
+    # Parse SxxExx or explicit Episode N embedded in title before falling back.
+    parsed_series, parsed_season, parsed_episode, parsed_title = parse_episode_details(raw_title)
+    if not season:
+        season = parsed_season
+    if not episode:
+        episode = parsed_episode
+    if not series:
+        series = parsed_series
+    if not episode_title or episode_title == raw_title:
+        episode_title = parsed_title
+    try:
+        season = max(1, int(season or 1))
+    except (TypeError, ValueError):
+        season = 1
+    try:
+        episode = max(1, int(episode or 1))
+    except (TypeError, ValueError):
+        episode = 1
+    return f"{series} S{season:02d}E{episode:02d} {episode_title}".strip()
+
+
 def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4", url: str = "") -> str:
-    """Release-style filename: Serial.SxxExx.EpisodeTitle.Quality.Website.ReleaseDetails.ext"""
+    """Build a release-style name without inventing season/episode numbers."""
     series, season, episode, episode_title = parse_episode_details(title)
     def clean(value):
         value = re.sub(r"[\s\-_.,():'\[\]]+", ".", str(value or "Unknown"))
@@ -163,6 +207,15 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
     source = get_source_tag(url)
     codec = "AAC" if res == "AUDIO" else "AAC2.0.H.264"
     ext = (extension or "mp4").lstrip(".")
+
+    # SonyLIV promos and movies are named from the actual page title; only
+    # include SxxExx when the title itself explicitly contains that marker.
+    if source == "SONYLIV" and not re.search(
+        r"(?i)(?:\bS\d{1,2}\s*E\d{1,3}\b|\bSeason\s*\d+\s+Episode\s*\d+\b|\b\d{1,2}x\d{1,3}\b)",
+        title or "",
+    ):
+        return f"{clean(title)}.{clean(res)}.Sonyliv.WEB-DL.{codec}-Shitij.{ext}"
+
     return f"{clean(series)}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
 
 
@@ -171,6 +224,13 @@ def build_stylish_caption(filename: str) -> str:
 
 
 def build_full_caption(title: str, quality: str, size: int, elapsed: float, url: str) -> str:
+    source = get_source_tag(url)
+    # SonyLIV promo/movie caption: no fabricated season/episode fields.
+    if source == "SONYLIV":
+        return (f"🎬 {title}\n"
+                f"📊 Quality: {quality}\n"
+                f"📦 Size: {format_size(size)}\n"
+                f"Ott/website :- Sonyliv")
     series, season, episode, episode_title = parse_episode_details(title)
     return (f"🎬 **Serial Name:** {series}\n"
             f"📺 **Episode Title:** {episode_title}\n"
@@ -178,7 +238,7 @@ def build_full_caption(title: str, quality: str, size: int, elapsed: float, url:
             f"📦 **Size:** {format_size(size)}\n"
             f"📚 **Season:** {season}\n"
             f"🎞 **Episode:** {episode}\n"
-            f"🌐 **Website:** {get_source_tag(url)}\n"
+            f"🌐 **Website:** {source}\n"
             f"⏱ **Time Taken:** {format_duration(int(elapsed))}")
 
 def ensure_dir(path: str):
@@ -227,7 +287,7 @@ async def download_thumbnail(url: str, output_dir: str, video_id: str) -> Option
                             pass
                         return final_jpg_path
                     except Exception as pil_err:
-                        logger.warning(f"PIL conversion failed; skipping thumbnail: {pil_err}")
+                        logger.warning(f"PIL conversion failed; thumbnail unavailable: {pil_err}. Install Pillow.")
                         try:
                             os.remove(temp_raw_path)
                         except Exception:
@@ -240,6 +300,25 @@ async def download_thumbnail(url: str, output_dir: str, video_id: str) -> Option
         return await asyncio.to_thread(_fetch_and_convert)
     except Exception as e:
         logger.error(f"Thumbnail thread spawn failed: {e}")
+        return None
+
+
+async def make_video_thumbnail(video_path: str, output_dir: str, tag: str) -> Optional[str]:
+    """Create a real JPEG frame from the downloaded video if the source thumbnail is missing."""
+    if not video_path or not os.path.isfile(video_path) or not shutil.which("ffmpeg"):
+        return None
+    safe_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(tag))[:60]
+    output_path = os.path.join(output_dir, f"thumb_frame_{safe_tag}.jpg")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-ss", "1", "-i", video_path, "-frames:v", "1",
+            "-q:v", "3", output_path,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        return output_path if proc.returncode == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0 else None
+    except Exception as exc:
+        logger.warning("Could not generate fallback video thumbnail: %s", exc)
         return None
 
 
@@ -694,8 +773,11 @@ class VideoDownloader:
                             seen[fmt["height"]] = fmt
                     unique_formats = sorted(seen.values(), key=lambda x: x["height"], reverse=True)
 
+                    normalized_title = normalize_media_title(
+                        info.get("title", "Unknown"), url=url, metadata=info
+                    )
                     v_info = VideoInfo(
-                        title=info.get("title", "Unknown"),
+                        title=normalized_title,
                         duration=info.get("duration", 0),
                         thumbnail=info.get("thumbnail", ""),
                         url=url,
@@ -1065,7 +1147,8 @@ async def cmd_help(event):
         "📖 **ALLU OTT Downloader Help**\n\n"
         "Send one or more HTTP/HTTPS video links, then choose a quality.\n"
         "Use `/batch PLAYLIST_URL` for authorized playlists (one-by-one, best available quality).\n"
-        "Use `/record URL 00:00:10 Title` to save the first 10 seconds of an authorized video.\n\n"
+        "Use `/record URL 00:00:10 Serial.Name.S01E05.Episode.Title` to save the first 10 seconds of an authorized video.\n"
+        "Record uploads use the same thumbnail, release filename, full caption and dump-channel backup.\n\n"
         "Sources include Hotstar, YouTube, Instagram, Google Drive, Gofile, "
         "Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
         "websites supported by yt-dlp.\n\n"
@@ -1253,7 +1336,7 @@ async def record_video(event):
         return
     url = event.pattern_match.group(1).strip()
     duration_text = event.pattern_match.group(2).strip()
-    title = event.pattern_match.group(3).strip()[:120]
+    title = re.sub(r"\s+", " ", event.pattern_match.group(3).strip())[:180]
     if not is_valid_url(url, bot_config.get("allowed_domains", [])):
         await event.reply("❌ Please provide a valid public HTTP(S) URL.")
         return
@@ -1300,6 +1383,8 @@ async def record_video(event):
             db.update_download(db_id, "failed")
             await status.edit(f"❌ Recording failed: `{strip_ansi(str(result.error or 'No output file'))[:220]}`", parse_mode="md")
             return
+        if not thumb_path:
+            thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"record_{user_id}_{int(time.time())}")
         max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
         if result.file_size > max_size:
             cleanup_file(result.file_path)
@@ -1307,8 +1392,12 @@ async def record_video(event):
             await status.edit("❌ Recorded file exceeds the configured Telegram upload size limit.")
             return
         ext = os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
+        # Keep the exact same release-style filename used by normal and batch downloads.
         safe_name = generate_stylish_filename(title, "best", ext, url=url)
-        target_path = os.path.join(downloader.output_dir, f"record_{user_id}_{int(time.time())}_{safe_name}")
+        target_path = os.path.join(downloader.output_dir, safe_name)
+        if os.path.exists(target_path):
+            stem, suffix = os.path.splitext(safe_name)
+            target_path = os.path.join(downloader.output_dir, f"{stem}.{int(time.time())}{suffix}")
         try:
             shutil.move(result.file_path, target_path)
         except Exception:
@@ -1508,6 +1597,8 @@ async def process_batch_queue(event, url, entries, quality, status):
                     failed += 1
                     db.update_download(dl_id, "failed")
                     continue
+                if not thumb_path:
+                    thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"batch_{index}_{int(time.time())}")
 
                 max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
                 if result.file_size > max_size:
@@ -1843,6 +1934,10 @@ async def callback_download(event):
             )
             return
 
+        # Use the original artwork when available; otherwise extract a real frame to avoid a black thumbnail.
+        if not thumbnail_path:
+            thumbnail_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"single_{video_info.video_id}_{int(time.time())}")
+
         # Verify size limit boundaries
         max_size = dl_config.get("max_file_size_mb", 2000) * 1024 * 1024
         if result.file_size > max_size:
@@ -1891,16 +1986,10 @@ async def callback_download(event):
                 except Exception:
                     pass
 
-        # Apply settings caption preference style (Displays ONLY the sleek Scene-tag filename if stylish is active)
-        if settings["caption_style"] == "stylish":
-            caption = build_stylish_caption(stylish_filename)
-        else:
-            caption = (
-                f"\U0001F3AC **{video_info.title}**\n"
-                f"\U0001F310 Source: {get_source_tag(url)}\n"
-                f"\U0001F4CA Resolution: {quality_label}\n"
-                f"\U0001F4E6 Size: {format_size(result.file_size)}"
-            )
+        # Always use the same full caption for single-link, batch and record uploads.
+        caption = build_full_caption(
+            video_info.title, quality_label, result.file_size, time.time() - start_time, url
+        )
 
         # Upload file directly using high-speed stream integration and embedding the converted, resized JPEG thumbnail!
         await bot.send_file(
