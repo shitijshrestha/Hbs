@@ -1,6 +1,5 @@
 import os
 import sys
-import json
 import re
 import time
 import sqlite3
@@ -199,11 +198,9 @@ def normalize_media_title(title: str, url: str = "", metadata: dict = None) -> s
 
 
 def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4", url: str = "") -> str:
-    """Build a release-style filename using the actual SonyLIV page title."""
-    series, season, episode, episode_title = parse_episode_details(title)
-
+    """Build a release-style filename while preserving real SonyLIV episode/promo titles."""
     def clean(value):
-        value = re.sub(r"[\\s\\-_.,():'\\[\\]]+", ".", str(value or "Unknown"))
+        value = re.sub(r"[\s\-_.,():'\[\]]+", ".", str(value or "Unknown"))
         return re.sub(r"[^A-Za-z0-9.]+", ".", value).strip(".") or "Unknown"
 
     res = str(resolution or "best")
@@ -215,10 +212,12 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
     codec = "AAC" if res == "AUDIO" else "AAC2.0.H.264"
     ext = (extension or "mp4").lstrip(".")
 
-    # Keep SonyLIV's real title, including SxxExx only when the page title has it.
     if source == "SONYLIV":
+        # The extractor title already contains the real SxxExx marker for episodes.
+        # Promos retain their actual title; no fake episode number is added.
         return f"{clean(title)}.{clean(res)}.SONYLIV.WEB-DL.{codec}-Shitij.{ext}"
 
+    series, season, episode, episode_title = parse_episode_details(title)
     return f"{clean(series)}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
 
 
@@ -229,37 +228,47 @@ def build_stylish_caption(filename: str) -> str:
 def build_full_caption(title: str, quality: str, size: int, elapsed: float, url: str) -> str:
     source = get_source_tag(url)
 
-    # SonyLIV: use website title/details without inventing metadata for promos.
     if source == "SONYLIV":
-        episode_match = re.search(
-            r"(?i)^(.*?)\\s+S(\\d{1,2})E(\\d{1,3})(?:[ ._-]+(.*))?$",
-            (title or "").strip(),
-        )
-        if episode_match:
-            series_name = episode_match.group(1).strip()
-            season_no = int(episode_match.group(2))
-            episode_no = int(episode_match.group(3))
-            episode_name = (episode_match.group(4) or "Episode").replace(".", " ").strip()
-            return (f"🎬 **Serial Name:** {series_name}\\n"
-                    f"📺 **Episode Title:** {episode_name}\\n"
-                    f"📚 **Season:** {season_no}\\n"
-                    f"🎞 **Episode:** {episode_no}\\n"
-                    f"📊 **Quality:** {quality}\\n"
-                    f"📦 **Size:** {format_size(size)}\\n"
+        raw_title = (title or "Video").strip()
+        # Accept common explicit episode markers from SonyLIV/extractor titles.
+        episode_patterns = [
+            r"(?i)^(.*?)\s+S(\d{1,2})\s*E(\d{1,3})(?:[ ._-]+(.*))?$",
+            r"(?i)^(.*?)\s+Season\s*(\d{1,2})\s+Episode\s*(\d{1,3})(?:[ ._-]+(.*))?$",
+            r"(?i)^(.*?)\s+(\d{1,2})x(\d{1,3})(?:[ ._-]+(.*))?$",
+        ]
+        match = None
+        for pattern in episode_patterns:
+            match = re.search(pattern, raw_title)
+            if match:
+                break
+
+        if match:
+            series_name = match.group(1).strip(" ._-") or raw_title
+            season_no = int(match.group(2))
+            episode_no = int(match.group(3))
+            episode_name = (match.group(4) or f"Episode {episode_no}").replace(".", " ").strip(" ._-")
+            if not episode_name:
+                episode_name = f"Episode {episode_no}"
+            return (f"🎬 **Serial Name:** {series_name}\n"
+                    f"📺 **Episode:** S{season_no:02d}E{episode_no:02d} - {episode_name}\n"
+                    f"📊 **Quality:** {quality}\n"
+                    f"📦 **Size:** {format_size(size)}\n"
                     f"🌐 **Website:** SonyLIV")
-        return (f"🎬 **Title:** {title}\\n"
-                f"📊 **Quality:** {quality}\\n"
-                f"📦 **Size:** {format_size(size)}\\n"
+
+        return (f"🎬 **Title:** {raw_title}\n"
+                f"🎞 **Type:** Promo Clip\n"
+                f"📊 **Quality:** {quality}\n"
+                f"📦 **Size:** {format_size(size)}\n"
                 f"🌐 **Website:** SonyLIV")
 
     series, season, episode, episode_title = parse_episode_details(title)
-    return (f"🎬 **Serial Name:** {series}\\n"
-            f"📺 **Episode Title:** {episode_title}\\n"
-            f"📊 **Quality:** {quality}\\n"
-            f"📦 **Size:** {format_size(size)}\\n"
-            f"📚 **Season:** {season}\\n"
-            f"🎞 **Episode:** {episode}\\n"
-            f"🌐 **Website:** {source}\\n"
+    return (f"🎬 **Serial Name:** {series}\n"
+            f"📺 **Episode Title:** {episode_title}\n"
+            f"📊 **Quality:** {quality}\n"
+            f"📦 **Size:** {format_size(size)}\n"
+            f"📚 **Season:** {season}\n"
+            f"🎞 **Episode:** {episode}\n"
+            f"🌐 **Website:** {source}\n"
             f"⏱ **Time Taken:** {format_duration(int(elapsed))}")
 
 
