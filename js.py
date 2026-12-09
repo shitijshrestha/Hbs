@@ -1,4 +1,3 @@
-import os
 import sys
 import re
 import time
@@ -99,6 +98,8 @@ def format_duration(seconds: int) -> str:
 def get_source_tag(url: str) -> str:
     """Return a source-specific release tag so YouTube is never mislabeled JH."""
     host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
+    if host.endswith("sonyliv.com"):
+        return "SONYLIV"
     if host.endswith(("hotstar.com", "jiohotstar.com")):
         return "JH"
     if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
@@ -196,35 +197,27 @@ def normalize_media_title(title: str, url: str = "", metadata: dict = None) -> s
 
 
 def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4", url: str = "") -> str:
-    """Build a release-style name without inventing season/episode numbers."""
+    """Build a release-style filename using the actual SonyLIV page title."""
     series, season, episode, episode_title = parse_episode_details(title)
+
     def clean(value):
-        value = re.sub(r"[\s\-_.,():'\[\]]+", ".", str(value or "Unknown"))
+        value = re.sub(r"[\\s\\-_.,():'\\[\\]]+", ".", str(value or "Unknown"))
         return re.sub(r"[^A-Za-z0-9.]+", ".", value).strip(".") or "Unknown"
 
-    def clean_series(value):
-        # Keep the requested show-name separator as a visible release-style "-".
-        parts = re.split(r"\s+-\s+", str(value or "Unknown"), maxsplit=1)
-        if len(parts) == 2:
-            return f"{clean(parts[0])}.-.{clean(parts[1])}"
-        return clean(value)
     res = str(resolution or "best")
-    if res == "best": res = "1080p"
-    if res == "audio": res = "AUDIO"
+    if res == "best":
+        res = "1080p"
+    if res == "audio":
+        res = "AUDIO"
     source = get_source_tag(url)
     codec = "AAC" if res == "AUDIO" else "AAC2.0.H.264"
     ext = (extension or "mp4").lstrip(".")
 
-    # SonyLIV promos and movies are named from the actual page title; only
-    # include SxxExx when the title itself explicitly contains that marker.
-    if source == "SONYLIV" and not re.search(
-        r"(?i)(?:\bS\d{1,2}\s*E\d{1,3}\b|\bSeason\s*\d+\s+Episode\s*\d+\b|\b\d{1,2}x\d{1,3}\b)",
-        title or "",
-    ):
+    # Keep SonyLIV's real title, including SxxExx only when the page title has it.
+    if source == "SONYLIV":
         return f"{clean(title)}.{clean(res)}.SONYLIV.WEB-DL.{codec}-Shitij.{ext}"
 
-    series_name = clean_series(series) if source == "SONYLIV" else clean(series)
-    return f"{series_name}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
+    return f"{clean(series)}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
 
 
 def build_stylish_caption(filename: str) -> str:
@@ -233,21 +226,40 @@ def build_stylish_caption(filename: str) -> str:
 
 def build_full_caption(title: str, quality: str, size: int, elapsed: float, url: str) -> str:
     source = get_source_tag(url)
-    # SonyLIV promo/movie caption: no fabricated season/episode fields.
+
+    # SonyLIV: use website title/details without inventing metadata for promos.
     if source == "SONYLIV":
-        return (f"🎬 {title}\n"
-                f"📊 Quality: {quality}\n"
-                f"📦 Size: {format_size(size)}\n"
-                f"Ott/website :- SONYLIV")
+        episode_match = re.search(
+            r"(?i)^(.*?)\\s+S(\\d{1,2})E(\\d{1,3})(?:[ ._-]+(.*))?$",
+            (title or "").strip(),
+        )
+        if episode_match:
+            series_name = episode_match.group(1).strip()
+            season_no = int(episode_match.group(2))
+            episode_no = int(episode_match.group(3))
+            episode_name = (episode_match.group(4) or "Episode").replace(".", " ").strip()
+            return (f"🎬 **Serial Name:** {series_name}\\n"
+                    f"📺 **Episode Title:** {episode_name}\\n"
+                    f"📚 **Season:** {season_no}\\n"
+                    f"🎞 **Episode:** {episode_no}\\n"
+                    f"📊 **Quality:** {quality}\\n"
+                    f"📦 **Size:** {format_size(size)}\\n"
+                    f"🌐 **Website:** SonyLIV")
+        return (f"🎬 **Title:** {title}\\n"
+                f"📊 **Quality:** {quality}\\n"
+                f"📦 **Size:** {format_size(size)}\\n"
+                f"🌐 **Website:** SonyLIV")
+
     series, season, episode, episode_title = parse_episode_details(title)
-    return (f"🎬 **Serial Name:** {series}\n"
-            f"📺 **Episode Title:** {episode_title}\n"
-            f"📊 **Quality:** {quality}\n"
-            f"📦 **Size:** {format_size(size)}\n"
-            f"📚 **Season:** {season}\n"
-            f"🎞 **Episode:** {episode}\n"
-            f"🌐 **Website:** {source}\n"
+    return (f"🎬 **Serial Name:** {series}\\n"
+            f"📺 **Episode Title:** {episode_title}\\n"
+            f"📊 **Quality:** {quality}\\n"
+            f"📦 **Size:** {format_size(size)}\\n"
+            f"📚 **Season:** {season}\\n"
+            f"🎞 **Episode:** {episode}\\n"
+            f"🌐 **Website:** {source}\\n"
             f"⏱ **Time Taken:** {format_duration(int(elapsed))}")
+
 
 def ensure_dir(path: str):
     """Create directory if it doesn't exist."""
@@ -633,9 +645,6 @@ class VideoDownloader:
             "fragment_retries": 8,
             "extractor_retries": 5,
             "file_access_retries": 3,
-            "concurrent_fragment_downloads": 8,
-            "buffersize": 1024 * 1024,
-            "http_chunk_size": 10 * 1024 * 1024,
             "ignoreerrors": False,
             "http_headers": {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
