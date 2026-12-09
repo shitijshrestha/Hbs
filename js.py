@@ -122,24 +122,64 @@ def get_source_tag(url: str) -> str:
     return re.sub(r"[^A-Z0-9]+", "", host.split(".")[0].upper())[:18] or "WEB"
 
 
-def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4", url: str = "") -> str:
-    """Build the existing release-style filename using the correct source tag."""
-    clean_title = re.sub(r'[\s\-_\,\.\(\)\:]+', '.', title or "Video")
-    clean_title = re.sub(r"[^A-Za-z0-9.]+", ".", clean_title).strip(".") or "Video"
-    res_str = f"{resolution}" if resolution else "720p"
-    if res_str == "best":
-        res_str = "1080p"
-    elif res_str == "audio":
-        res_str = "AUDIO"
+def parse_episode_details(title: str):
+    """Best-effort SxxExx / season-episode parser from a media title."""
+    raw = (title or "Video").strip()
+    patterns = [
+        r"(?i)(?:^|[ ._\-])S(\d{1,2})[ ._\-]*E(\d{1,3})(?:[ ._\-]+(.*))?$",
+        r"(?i)(?:^|[ ._\-])Season[ ._\-]*(\d{1,2})[ ._\-]+Episode[ ._\-]*(\d{1,3})(?:[ ._\-]+(.*))?$",
+        r"(?i)(?:^|[ ._\-])(\d{1,2})x(\d{1,3})(?:[ ._\-]+(.*))?$",
+    ]
+    season = episode = None
+    ep_title = raw
+    for pat in patterns:
+        m = re.search(pat, raw)
+        if m:
+            season, episode = int(m.group(1)), int(m.group(2))
+            ep_title = (m.group(3) or "Episode").strip(" ._-:") or "Episode"
+            break
+    if season is None:
+        m = re.search(r"(?i)(?:season|s)[ ._-]*(\d{1,2})", raw)
+        season = int(m.group(1)) if m else 1
+    if episode is None:
+        m = re.search(r"(?i)(?:episode|ep|e)[ ._-]*(\d{1,3})", raw)
+        episode = int(m.group(1)) if m else 1
+    # Derive a series name by removing season/episode markers and trailing episode title.
+    series = re.sub(r"(?i)[ ._-]*(?:S\d{1,2}[ ._-]*E\d{1,3}|Season[ ._-]*\d{1,2}[ ._-]+Episode[ ._-]*\d{1,3}|\d{1,2}x\d{1,3}).*$", "", raw).strip(" ._-")
+    if not series:
+        series = raw
+    return series or "Unknown Serial", season, episode, ep_title
 
-    source_tag = get_source_tag(url)
-    codec_tag = "AAC" if res_str == "AUDIO" else "AAC2.0.H.264"
-    return f"{clean_title}.{res_str}.{source_tag}.WEB-DL.{codec_tag}-Shitij.{extension}"
+
+def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4", url: str = "") -> str:
+    """Release-style filename: Serial.SxxExx.EpisodeTitle.Quality.Website.ReleaseDetails.ext"""
+    series, season, episode, episode_title = parse_episode_details(title)
+    def clean(value):
+        value = re.sub(r"[\s\-_.,():'\[\]]+", ".", str(value or "Unknown"))
+        return re.sub(r"[^A-Za-z0-9.]+", ".", value).strip(".") or "Unknown"
+    res = str(resolution or "best")
+    if res == "best": res = "1080p"
+    if res == "audio": res = "AUDIO"
+    source = get_source_tag(url)
+    codec = "AAC" if res == "AUDIO" else "AAC2.0.H.264"
+    ext = (extension or "mp4").lstrip(".")
+    return f"{clean(series)}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
 
 
 def build_stylish_caption(filename: str) -> str:
-    """Generates clean stylish caption blocks containing ONLY the standard Scene-tag file name."""
     return f"`{filename}`"
+
+
+def build_full_caption(title: str, quality: str, size: int, elapsed: float, url: str) -> str:
+    series, season, episode, episode_title = parse_episode_details(title)
+    return (f"🎬 **Serial Name:** {series}\n"
+            f"📺 **Episode Title:** {episode_title}\n"
+            f"📊 **Quality:** {quality}\n"
+            f"📦 **Size:** {format_size(size)}\n"
+            f"📚 **Season:** {season}\n"
+            f"🎞 **Episode:** {episode}\n"
+            f"🌐 **Website:** {get_source_tag(url)}\n"
+            f"⏱ **Time Taken:** {format_duration(int(elapsed))}")
 
 def ensure_dir(path: str):
     """Create directory if it doesn't exist."""
@@ -1254,6 +1294,7 @@ async def record_video(event):
         settings = db.get_user_settings(user_id)
         db_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), url, title, f"record-{seconds}s")
         await status.edit(f"🎥 **Recording:** {title}\n⏱ Requested duration: `{duration_text}`\n⬇️ Downloading authorized video segment...", parse_mode="md")
+        record_started = time.time()
         result = await downloader.download(url, quality="best", preferred_lang=settings.get("audio_language", "auto"), record_duration=seconds)
         if not result.success or not result.file_path or not os.path.isfile(result.file_path):
             db.update_download(db_id, "failed")
@@ -1273,8 +1314,7 @@ async def record_video(event):
         except Exception:
             target_path = result.file_path
         actual_duration = min(seconds, int(info.duration or seconds)) if info.duration else seconds
-        caption = (build_stylish_caption(os.path.basename(target_path)) if settings.get("caption_style") == "stylish" else
-                   f"🎬 **{title}**\n🌐 Source: {get_source_tag(url)}\n⏱ Recorded: `{duration_text}`\n📦 Size: {format_size(result.file_size)}")
+        caption = build_full_caption(title, "best", result.file_size, time.time() - record_started, url)
         attrs = [DocumentAttributeVideo(duration=max(1, actual_duration), w=max(1, int(info.width or 1920)), h=max(1, int(info.height or 1080)), supports_streaming=True)]
         await status.edit("📤 **Uploading recorded video with thumbnail...**", parse_mode="md")
         await bot.send_file(event.chat_id, target_path, caption=caption, parse_mode="md", supports_streaming=True, thumb=thumb_path, attributes=attrs)
@@ -1297,6 +1337,8 @@ async def record_video(event):
         active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
 
 
+
+
 # =========================================
 # Main Link Parser Interaction
 # =========================================
@@ -1312,6 +1354,9 @@ async def batch_playlist(event):
     if not await check_user(event):
         return
     url = event.pattern_match.group(1).strip()
+    queued = getattr(bot, "_batch_queue", {}).pop(event.sender_id, None)
+    if queued and queued.get("url") == url:
+        event._batch_quality = queued.get("quality", "best")
     if not is_valid_url(url, bot_config.get("allowed_domains", [])):
         await event.reply("❌ Please provide a valid public HTTP(S) playlist URL.")
         return
@@ -1366,7 +1411,10 @@ async def batch_playlist(event):
         return results, None
 
     try:
-        entries, extract_error = await asyncio.to_thread(_extract_playlist)
+        if queued and queued.get("url") == url:
+            entries, extract_error = queued.get("entries", []), None
+        else:
+            entries, extract_error = await asyncio.to_thread(_extract_playlist)
     except Exception as exc:
         logger.exception("Playlist extraction failed")
         raw_error = strip_ansi(str(exc))[:350]
@@ -1389,6 +1437,32 @@ async def batch_playlist(event):
         await status.edit("❌ " + (extract_error or "No downloadable entries found."))
         return
 
+    if not (queued and queued.get("url") == url):
+        # Detect the available resolutions before downloading anything; user chooses once for the queue.
+        detected = set()
+        for item_url, _listed_title in entries:
+            meta, _meta_err = await downloader.get_info(item_url)
+            if meta:
+                detected.update(fmt.get("label") for fmt in meta.formats if fmt.get("label"))
+        quality_options = sorted(detected, key=lambda q: int(q[:-1]) if q[:-1].isdigit() else 0, reverse=True)
+        if not quality_options:
+            quality_options = ["best"]
+        qbuttons = [[Button.inline(f"🎞 {q}", data=f"batchq|{q}".encode())] for q in quality_options[:8]]
+        qbuttons.append([Button.inline("🏆 Best available", data=b"batchq|best")])
+        prompt = await status.edit(
+            f"📃 **Playlist detected: {len(entries)} videos**\n"
+            f"🔎 Available qualities: {', '.join(quality_options[:8]) or 'Best available'}\n\n"
+            "Choose quality. Downloads will start one-by-one after selection.",
+            buttons=qbuttons, parse_mode="md")
+        if not hasattr(bot, "_pending_batches"):
+            bot._pending_batches = {}
+        bot._pending_batches[prompt.id] = {"url": url, "entries": entries, "user_id": user_id}
+        return
+
+    await process_batch_queue(event, url, entries, (queued or {}).get("quality", "best"), status)
+
+async def process_batch_queue(event, url, entries, quality, status):
+    user_id = event.sender_id
     count = len(entries)
     if not has_unlimited_access(user_id):
         allowed, remaining = db.reserve_daily_tasks(user_id, count, FREE_DAILY_TASKS)
@@ -1402,7 +1476,7 @@ async def batch_playlist(event):
     await status.edit(
         f"📃 **Playlist detected: {count} videos**\n"
         f"📥 Queue: {count} episodes\n"
-        "🎞 Quality: Best available\n\n"
+        f"🎞 Quality: {quality}\n\n"
         "Starting one-by-one processing...",
         parse_mode="md",
     )
@@ -1425,9 +1499,11 @@ async def batch_playlist(event):
                     logger.warning("Batch metadata failed for %s: %s", item_url, err)
                     continue
 
-                dl_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), item_url, info.title, "best")
+                episode_started = time.time()
+                selected_quality = quality
+                dl_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), item_url, info.title, selected_quality)
                 thumb_path = await download_thumbnail(info.thumbnail, downloader.output_dir, info.video_id or f"batch_{index}")
-                result = await downloader.download(item_url, quality="best", preferred_lang=settings.get("audio_language", "auto"))
+                result = await downloader.download(item_url, quality=selected_quality, preferred_lang=settings.get("audio_language", "auto"))
                 if not result.success or not result.file_path or not os.path.isfile(result.file_path):
                     failed += 1
                     db.update_download(dl_id, "failed")
@@ -1440,22 +1516,17 @@ async def batch_playlist(event):
                     db.update_download(dl_id, "too_large")
                     continue
 
-                extension = settings.get("format_preference", "mp4") or os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
-                filename = generate_stylish_filename(info.title, "best", extension, url=item_url)
-                target_path = os.path.join(downloader.output_dir, f"batch_{index}_{filename}")
+                extension = os.path.splitext(result.file_path)[1].lstrip(".") or settings.get("format_preference", "mp4") or "mp4"
+                actual_quality = selected_quality if selected_quality != "best" else (f"{info.height}p" if info.height else "best")
+                filename = generate_stylish_filename(info.title, actual_quality, extension, url=item_url)
+                target_path = os.path.join(downloader.output_dir, filename)
                 try:
                     shutil.move(result.file_path, target_path)
                 except Exception:
                     target_path = result.file_path
 
-                if settings.get("caption_style") == "stylish":
-                    caption = build_stylish_caption(os.path.basename(target_path))
-                else:
-                    caption = (
-                        f"🎬 **{info.title}**\n🌐 Source: {get_source_tag(item_url)}\n"
-                        f"📊 Quality: Best available\n📦 Size: {format_size(result.file_size)}\n"
-                        f"📃 Episode: {index}/{count}"
-                    )
+                episode_elapsed = time.time() - episode_started
+                caption = build_full_caption(info.title, actual_quality, result.file_size, episode_elapsed, item_url)
                 video_attrs = [DocumentAttributeVideo(
                     duration=max(0, int(info.duration or 0)),
                     w=max(1, int(info.width or 1920)),
@@ -1506,6 +1577,25 @@ async def batch_playlist(event):
         )
     finally:
         active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
+
+
+@bot.on(events.CallbackQuery(pattern=rb"batchq\|(.+)"))
+async def batch_quality_selected(event):
+    user_id = event.sender_id
+    pending = getattr(bot, "_pending_batches", {}).get(event.message_id)
+    if not pending or pending.get("user_id") != user_id:
+        await event.answer("Batch session expired or not yours.", alert=True)
+        return
+    quality = event.pattern_match.group(1).decode()
+    entries = pending["entries"]
+    url = pending["url"]
+    await event.answer(f"Selected {quality}")
+    await event.edit(f"🎞 **Quality selected:** {quality}\n📥 Starting sequential downloads...", buttons=None, parse_mode="md")
+    class BatchEvent:
+        sender_id = user_id
+        chat_id = event.chat_id
+        sender = awaitable_sender = event.sender
+    await process_batch_queue(BatchEvent(), url, entries, quality, event.message)
 
 
 @bot.on(events.NewMessage(func=lambda e: e.is_private and bool(e.raw_text) and not e.raw_text.startswith("/")))
