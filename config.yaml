@@ -8,7 +8,7 @@ download:
   max_file_size_mb: 2000
   default_quality: "best"
   cleanup_after_upload: true
-  dump_channel_id: null  # Set your private dump channel ID (e.g. -1002627919828)
+  dump_channel_id: null  # Set your private dump channel ID (e.g. -1005985414154)
   proxy: ""
   cookiefile: "cookies.txt"  # Generic fallback; platform files are auto-detected first
   cookies_dir: "."  # Folder containing youtube_cookies.txt, Vimeo_cookies.txt, dailymotion_cookies.txt
