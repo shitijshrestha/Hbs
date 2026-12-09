@@ -176,6 +176,17 @@ def normalize_media_title(title: str, url: str = "", metadata: dict = None) -> s
         )
         if not has_explicit_episode:
             return raw_title
+    # YouTube videos are usually standalone titles, not TV episodes. Do not
+    # manufacture S01E01 or duplicate the title unless episode metadata is explicit.
+    if get_source_tag(url) == "YOUTUBE":
+        has_explicit_episode = bool(
+            season and episode or re.search(
+                r"(?i)(?:\bS\d{1,2}\s*E\d{1,3}\b|\bSeason\s*\d+\s+Episode\s*\d+\b|\b\d{1,2}x\d{1,3}\b)",
+                raw_title,
+            )
+        )
+        if not has_explicit_episode:
+            return raw_title
     # Parse SxxExx or explicit Episode N embedded in title before falling back.
     parsed_series, parsed_season, parsed_episode, parsed_title = parse_episode_details(raw_title)
     if not season:
@@ -722,7 +733,9 @@ class VideoDownloader:
 
         # Explicit environment path is useful on hosted servers where the cookie
         # file is mounted outside the project directory.
-        env_cookie = os.getenv("YTDLP_COOKIEFILE")
+        # YouTube may use its own cookie export; generic YTDLP_COOKIEFILE remains fallback.
+        env_cookie = (os.getenv("YOUTUBE_COOKIEFILE") if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) else None)
+        env_cookie = env_cookie or os.getenv("YTDLP_COOKIEFILE")
         if env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
             selected_cookie = os.path.abspath(os.path.expanduser(env_cookie))
         if selected_cookie:
@@ -895,21 +908,32 @@ class VideoDownloader:
                         }]
                 elif format_id:
                     if ffmpeg_available:
-                        opts["format"] = f"{format_id}+bestaudio{audio_selector}/bestaudio"
+                        if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+                            # YouTube format IDs may be video-only, audio-only, or already muxed.
+                            # Try merging first, then the selected stream, then a compatible fallback.
+                            opts["format"] = f"{format_id}+bestaudio{audio_selector}/{format_id}/best"
+                        else:
+                            opts["format"] = f"{format_id}+bestaudio{audio_selector}/bestaudio"
                     else:
                         opts["format"] = f"{format_id}/best"
                 elif not ffmpeg_available:
                     opts["format"] = "best[ext=mp4]/best"
                     logger.warning("FFmpeg missing. Downloading direct pre-merged video stream.")
                 elif quality == "best":
-                    opts["format"] = f"bestvideo[ext=mp4]+bestaudio{audio_selector}[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
+                    if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+                        opts["format"] = f"bestvideo+bestaudio{audio_selector}/bestvideo+bestaudio/best"
+                    else:
+                        opts["format"] = f"bestvideo[ext=mp4]+bestaudio{audio_selector}[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
                 elif quality.endswith("p"):
                     height = quality.replace("p", "")
-                    opts["format"] = (
-                        f"bestvideo[height<={height}][ext=mp4]+bestaudio{audio_selector}[ext=m4a]/"
-                        f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
-                        f"best[height<={height}][ext=mp4]/best"
-                    )
+                    if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+                        opts["format"] = f"bestvideo[height<={height}]+bestaudio{audio_selector}/best[height<={height}]/best"
+                    else:
+                        opts["format"] = (
+                            f"bestvideo[height<={height}][ext=mp4]+bestaudio{audio_selector}[ext=m4a]/"
+                            f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
+                            f"best[height<={height}][ext=mp4]/best"
+                        )
                 else:
                     opts["format"] = "best[ext=mp4]/best"
 
@@ -1122,9 +1146,10 @@ def get_dump_channel_target():
     return target or None
 
 
-async def upload_to_user_and_dump(event, file_path, *, supports_streaming=True, thumb=None, attributes=None, progress_callback=None):
-    """Upload the same file to the requesting chat and, if configured, the dump channel."""
+async def upload_to_user_and_dump(event, file_path, *, caption=None, supports_streaming=True, thumb=None, attributes=None, progress_callback=None):
+    """Upload the same file with the same filename caption to user chat and dump channel."""
     upload_kwargs = {
+        "caption": caption,
         "supports_streaming": supports_streaming,
         "thumb": thumb,
         "attributes": attributes,
@@ -1241,7 +1266,7 @@ async def cmd_help(event):
         "Send one or more HTTP/HTTPS video links, then choose a quality.\n"
         "Use `/batch PLAYLIST_URL` for authorized playlists (one-by-one, best available quality).\n"
         "Use `/record URL 00:00:10 Serial.Name.S01E05.Episode.Title` to save the first 10 seconds of an authorized video.\n"
-        "Uploads are delivered to the user chat and the configured dump channel; filenames are used without upload captions.\n\n"
+        "Uploads are delivered to the user chat and configured dump channel with the generated filename as the Telegram caption.\n\n"
         "Sources include Hotstar, YouTube, Instagram, Google Drive, Gofile, "
         "Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
         "websites supported by yt-dlp.\n\n"
@@ -2084,6 +2109,7 @@ async def callback_download(event):
         await upload_to_user_and_dump(
             event,
             actual_upload_path,
+            caption=stylish_filename,
             supports_streaming=True,
             progress_callback=upload_progress,
             thumb=thumbnail_path,
