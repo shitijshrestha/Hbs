@@ -197,8 +197,18 @@ def normalize_media_title(title: str, url: str = "", metadata: dict = None) -> s
     if not episode_title or episode_title == raw_title:
         # The suffix after SxxExx is the best source when it exists in the title.
         episode_title = parsed_title if parsed_title and parsed_title != "Episode" else None
-    if not episode_title:
-        episode_title = f"Episode {episode or parsed_episode}"
+    if not episode_title or re.fullmatch(r"(?i)episode[ ._-]*\d+", str(episode_title).strip()):
+        # SonyLIV episode URLs commonly end with /the-final-truth-1090532345.
+        # Use that human-readable slug instead of the generic "Episode 54" label.
+        if get_source_tag(url) == "SONYLIV":
+            path_parts = [part for part in urlparse(url).path.split("/") if part]
+            slug = path_parts[-1] if path_parts else ""
+            slug = re.sub(r"-?\d{6,}$", "", slug).strip("-._ ")
+            slug_title = re.sub(r"[-_.]+", " ", slug).strip()
+            if slug_title and not re.fullmatch(r"(?i)(episode|promo|watch)", slug_title):
+                episode_title = slug_title.title()
+        if not episode_title or re.fullmatch(r"(?i)episode[ ._-]*\d+", str(episode_title).strip()):
+            episode_title = f"Episode {episode or parsed_episode}"
 
     try:
         season = max(1, int(season or 1))
@@ -1160,35 +1170,70 @@ def get_dump_channel_target():
     return target if target.startswith("@") else "@" + target
 
 
+# Keep each Telegram Bot API upload comfortably below its approximately 2 GB limit.
+TELEGRAM_PART_SIZE = 1900 * 1024 * 1024
+
+
+def split_file_for_telegram(file_path: str, part_size: int = TELEGRAM_PART_SIZE) -> list[str]:
+    """Split a large file into sequential binary parts; concatenating parts restores the original."""
+    file_size = os.path.getsize(file_path)
+    if file_size <= part_size:
+        return [file_path]
+
+    parts = []
+    with open(file_path, "rb") as source:
+        index = 1
+        while True:
+            chunk = source.read(part_size)
+            if not chunk:
+                break
+            part_path = f"{file_path}.part{index:03d}"
+            with open(part_path, "wb") as part_file:
+                part_file.write(chunk)
+            parts.append(part_path)
+            index += 1
+    return parts
+
+
 async def upload_to_user_and_dump(event, file_path, *, caption=None, supports_streaming=True, thumb=None, attributes=None, progress_callback=None):
-    """Upload the same video, filename caption, and thumbnail to user and dump channel."""
-    # Every upload path (single, batch, and record) uses the exact final filename as caption.
+    """Upload one file or automatically split oversized files into ordered Telegram parts."""
     if caption is None:
         caption = os.path.basename(file_path)
-    upload_kwargs = {
-        "caption": caption,
-        "supports_streaming": supports_streaming,
-        "thumb": thumb if thumb and os.path.isfile(thumb) else None,
-        "attributes": attributes,
-    }
-    if progress_callback is not None:
-        upload_kwargs["progress_callback"] = progress_callback
-
-    # First deliver to the user's bot chat.
-    await bot.send_file(event.chat_id, file_path, **upload_kwargs)
-
-    # Then send a second copy to the configured dump channel.
+    parts = split_file_for_telegram(file_path)
+    total_parts = len(parts)
     dump_target = get_dump_channel_target()
-    if dump_target:
-        try:
-            same_numeric_chat = isinstance(dump_target, int) and dump_target == int(event.chat_id)
-            if not same_numeric_chat:
-                await bot.send_file(dump_target, file_path, **upload_kwargs)
-                logger.info("Backup uploaded to configured dump channel: %s", dump_target)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("User upload succeeded but dump-channel upload failed")
+    same_numeric_chat = bool(dump_target and isinstance(dump_target, int) and dump_target == int(event.chat_id))
+
+    try:
+        for index, part_path in enumerate(parts, 1):
+            part_caption = caption if total_parts == 1 else f"{caption}\n\n📦 Part {index}/{total_parts}\nℹ️ Join all parts in order to restore the original video."
+            upload_kwargs = {
+                "caption": part_caption,
+                # Split binary chunks are intended to be reassembled, not played individually.
+                "supports_streaming": supports_streaming if total_parts == 1 else False,
+                "thumb": thumb if total_parts == 1 and thumb and os.path.isfile(thumb) else None,
+                "attributes": attributes if total_parts == 1 else None,
+            }
+            if progress_callback is not None and total_parts == 1:
+                upload_kwargs["progress_callback"] = progress_callback
+
+            await bot.send_file(event.chat_id, part_path, **upload_kwargs)
+            if dump_target and not same_numeric_chat:
+                try:
+                    await bot.send_file(dump_target, part_path, **upload_kwargs)
+                    logger.info("Backup part %s/%s uploaded to dump channel: %s", index, total_parts, dump_target)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("User upload succeeded but dump-channel part %s/%s failed", index, total_parts)
+
+        if total_parts > 1:
+            logger.info("Uploaded %s split parts for %s", total_parts, file_path)
+    finally:
+        # Remove temporary split chunks; the original downloaded file remains for normal cleanup.
+        if total_parts > 1:
+            for part_path in parts:
+                cleanup_file(part_path)
 
 MAX_CONCURRENT = bot_config.get("max_concurrent_downloads", 3)
 
@@ -1762,13 +1807,6 @@ async def process_batch_queue(event, url, entries, quality, status):
                 if not thumb_path:
                     thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"batch_{index}_{int(time.time())}")
 
-                max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
-                if result.file_size > max_size:
-                    cleanup_file(result.file_path)
-                    failed += 1
-                    db.update_download(dl_id, "too_large")
-                    continue
-
                 extension = os.path.splitext(result.file_path)[1].lstrip(".") or settings.get("format_preference", "mp4") or "mp4"
                 actual_quality = selected_quality if selected_quality != "best" else (f"{info.height}p" if info.height else "best")
                 filename = generate_stylish_filename(info.title, actual_quality, extension, url=item_url)
@@ -2090,19 +2128,6 @@ async def callback_download(event):
         # Use the original artwork when available; otherwise extract a real frame to avoid a black thumbnail.
         if not thumbnail_path:
             thumbnail_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"single_{video_info.video_id}_{int(time.time())}")
-
-        # Verify size limit boundaries
-        max_size = dl_config.get("max_file_size_mb", 2000) * 1024 * 1024
-        if result.file_size > max_size:
-            cleanup_file(result.file_path)
-            db.update_download(dl_id, "too_large")
-            await event.edit(
-                f"\u274c **File too large** ({format_size(result.file_size)})\n"
-                f"Max permitted limit for bots: {format_size(max_size)}.\n"
-                f"Please request a lower video quality.",
-                parse_mode="md",
-            )
-            return
 
         # Dynamic Stylish File Renaming & Formatting logic
         format_ext = settings["format_preference"]
