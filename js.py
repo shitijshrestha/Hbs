@@ -176,17 +176,6 @@ def normalize_media_title(title: str, url: str = "", metadata: dict = None) -> s
         )
         if not has_explicit_episode:
             return raw_title
-    # YouTube videos are usually standalone titles, not TV episodes. Do not
-    # manufacture S01E01 or duplicate the title unless episode metadata is explicit.
-    if get_source_tag(url) == "YOUTUBE":
-        has_explicit_episode = bool(
-            season and episode or re.search(
-                r"(?i)(?:\bS\d{1,2}\s*E\d{1,3}\b|\bSeason\s*\d+\s+Episode\s*\d+\b|\b\d{1,2}x\d{1,3}\b)",
-                raw_title,
-            )
-        )
-        if not has_explicit_episode:
-            return raw_title
     # Parse SxxExx or explicit Episode N embedded in title before falling back.
     parsed_series, parsed_season, parsed_episode, parsed_title = parse_episode_details(raw_title)
     if not season:
@@ -223,26 +212,13 @@ def generate_stylish_filename(title: str, resolution: str, extension: str = "mp4
     codec = "AAC" if res == "AUDIO" else "AAC2.0.H.264"
     ext = (extension or "mp4").lstrip(".")
 
-    # Use one consistent filename pattern for every supported website:
-    # Title.Resolution.Website.WEB-DL.Codec-Shitij.extension
-    # Keep the extractor's actual title intact, including episode markers or Promo.
-    source_labels = {
-        "SONYLIV": "Sonyliv",
-        "GILLITV": "GilliTV",
-        "JH": "JioHotstar",
-        "YOUTUBE": "YouTube",
-        "INSTAGRAM": "Instagram",
-        "GDRIVE": "GDrive",
-        "GOFILE": "Gofile",
-        "TELEGRAM": "Telegram",
-        "DAILYMOTION": "Dailymotion",
-        "BILIBILI": "Bilibili",
-        "VIMEO": "Vimeo",
-        "HLS": "HLS",
-        "WEB": "WEB",
-    }
-    source_label = source_labels.get(source, source.title())
-    return f"{clean(title)}.{clean(res)}.{source_label}.WEB-DL.{codec}-Shitij.{ext}"
+    if source == "SONYLIV":
+        # The extractor title already contains the real SxxExx marker for episodes.
+        # Promos retain their actual title; no fake episode number is added.
+        return f"{clean(title)}.{clean(res)}.SONYLIV.WEB-DL.{codec}-Shitij.{ext}"
+
+    series, season, episode, episode_title = parse_episode_details(title)
+    return f"{clean(series)}.S{season:02d}E{episode:02d}.{clean(episode_title)}.{clean(res)}.{source}.WEB-DL.{codec}-Shitij.{ext}"
 
 
 def build_stylish_caption(filename: str) -> str:
@@ -250,41 +226,43 @@ def build_stylish_caption(filename: str) -> str:
 
 
 def build_full_caption(title: str, quality: str, size: int, elapsed: float, url: str) -> str:
-    """Build one consistent upload caption for every supported website."""
     source = get_source_tag(url)
-    raw_title = (title or "Video").strip()
 
-    # SonyLIV titles commonly include an SxxExx marker followed by the episode title.
-    # Extract it so the upload caption can show the series and episode title separately.
-    episode_patterns = [
-        r"(?i)^(.*?)\s+S(\d{1,2})\s*E(\d{1,3})(?:[ ._-]+(.*))?$",
-        r"(?i)^(.*?)\s+Season\s*(\d{1,2})\s+Episode\s*(\d{1,3})(?:[ ._-]+(.*))?$",
-        r"(?i)^(.*?)\s+(\d{1,2})x(\d{1,3})(?:[ ._-]+(.*))?$",
-    ]
-
-    match = None
     if source == "SONYLIV":
+        raw_title = (title or "Video").strip()
+        # Accept common explicit episode markers from SonyLIV/extractor titles.
+        episode_patterns = [
+            r"(?i)^(.*?)\s+S(\d{1,2})\s*E(\d{1,3})(?:[ ._-]+(.*))?$",
+            r"(?i)^(.*?)\s+Season\s*(\d{1,2})\s+Episode\s*(\d{1,3})(?:[ ._-]+(.*))?$",
+            r"(?i)^(.*?)\s+(\d{1,2})x(\d{1,3})(?:[ ._-]+(.*))?$",
+        ]
+        match = None
         for pattern in episode_patterns:
             match = re.search(pattern, raw_title)
             if match:
                 break
 
-    if match:
-        series_name = match.group(1).strip(" ._-") or raw_title
-        season = int(match.group(2))
-        episode = int(match.group(3))
-        episode_title = (match.group(4) or f"Episode {episode}").replace(".", " ").strip(" ._-")
-        if not episode_title:
-            episode_title = f"Episode {episode}"
-    elif source == "SONYLIV" and re.search(r"(?i)\bpromo\b", raw_title):
-        series_name = re.sub(r"(?i)[ ._-]*promo.*$", "", raw_title).strip(" ._-") or raw_title
-        episode_title = "Promo"
-        season = "N/A"
-        episode = "N/A"
-    else:
-        series_name, season, episode, episode_title = parse_episode_details(raw_title)
+        if match:
+            series_name = match.group(1).strip(" ._-") or raw_title
+            season_no = int(match.group(2))
+            episode_no = int(match.group(3))
+            episode_name = (match.group(4) or f"Episode {episode_no}").replace(".", " ").strip(" ._-")
+            if not episode_name:
+                episode_name = f"Episode {episode_no}"
+            return (f"🎬 **Serial Name:** {series_name}\n"
+                    f"📺 **Episode:** S{season_no:02d}E{episode_no:02d} - {episode_name}\n"
+                    f"📊 **Quality:** {quality}\n"
+                    f"📦 **Size:** {format_size(size)}\n"
+                    f"🌐 **Website:** SonyLIV")
 
-    return (f"🎬 **Serial Name:** {series_name}\n"
+        return (f"🎬 **Title:** {raw_title}\n"
+                f"🎞 **Type:** Promo Clip\n"
+                f"📊 **Quality:** {quality}\n"
+                f"📦 **Size:** {format_size(size)}\n"
+                f"🌐 **Website:** SonyLIV")
+
+    series, season, episode, episode_title = parse_episode_details(title)
+    return (f"🎬 **Serial Name:** {series}\n"
             f"📺 **Episode Title:** {episode_title}\n"
             f"📊 **Quality:** {quality}\n"
             f"📦 **Size:** {format_size(size)}\n"
@@ -733,9 +711,7 @@ class VideoDownloader:
 
         # Explicit environment path is useful on hosted servers where the cookie
         # file is mounted outside the project directory.
-        # YouTube may use its own cookie export; generic YTDLP_COOKIEFILE remains fallback.
-        env_cookie = (os.getenv("YOUTUBE_COOKIEFILE") if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) else None)
-        env_cookie = env_cookie or os.getenv("YTDLP_COOKIEFILE")
+        env_cookie = os.getenv("YTDLP_COOKIEFILE")
         if env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
             selected_cookie = os.path.abspath(os.path.expanduser(env_cookie))
         if selected_cookie:
@@ -908,32 +884,21 @@ class VideoDownloader:
                         }]
                 elif format_id:
                     if ffmpeg_available:
-                        if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-                            # YouTube format IDs may be video-only, audio-only, or already muxed.
-                            # Try merging first, then the selected stream, then a compatible fallback.
-                            opts["format"] = f"{format_id}+bestaudio{audio_selector}/{format_id}/best"
-                        else:
-                            opts["format"] = f"{format_id}+bestaudio{audio_selector}/bestaudio"
+                        opts["format"] = f"{format_id}+bestaudio{audio_selector}/bestaudio"
                     else:
                         opts["format"] = f"{format_id}/best"
                 elif not ffmpeg_available:
                     opts["format"] = "best[ext=mp4]/best"
                     logger.warning("FFmpeg missing. Downloading direct pre-merged video stream.")
                 elif quality == "best":
-                    if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-                        opts["format"] = f"bestvideo+bestaudio{audio_selector}/bestvideo+bestaudio/best"
-                    else:
-                        opts["format"] = f"bestvideo[ext=mp4]+bestaudio{audio_selector}[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
+                    opts["format"] = f"bestvideo[ext=mp4]+bestaudio{audio_selector}[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
                 elif quality.endswith("p"):
                     height = quality.replace("p", "")
-                    if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-                        opts["format"] = f"bestvideo[height<={height}]+bestaudio{audio_selector}/best[height<={height}]/best"
-                    else:
-                        opts["format"] = (
-                            f"bestvideo[height<={height}][ext=mp4]+bestaudio{audio_selector}[ext=m4a]/"
-                            f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
-                            f"best[height<={height}][ext=mp4]/best"
-                        )
+                    opts["format"] = (
+                        f"bestvideo[height<={height}][ext=mp4]+bestaudio{audio_selector}[ext=m4a]/"
+                        f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
+                        f"best[height<={height}][ext=mp4]/best"
+                    )
                 else:
                     opts["format"] = "best[ext=mp4]/best"
 
@@ -1121,58 +1086,6 @@ db = Database()
 
 # Enforce concurrent download limits
 active_downloads: dict[int, int] = {}
-active_tasks: dict[int, set[asyncio.Task]] = {}
-
-def register_active_task(user_id: int):
-    task = asyncio.current_task()
-    if task is not None:
-        active_tasks.setdefault(user_id, set()).add(task)
-
-def unregister_active_task(user_id: int):
-    task = asyncio.current_task()
-    tasks = active_tasks.get(user_id)
-    if tasks is not None and task in tasks:
-        tasks.discard(task)
-        if not tasks:
-            active_tasks.pop(user_id, None)
-
-
-def get_dump_channel_target():
-    """Return the configured dump destination (numeric ID or @username)."""
-    target = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
-    if target is None:
-        return None
-    target = str(target).strip()
-    return target or None
-
-
-async def upload_to_user_and_dump(event, file_path, *, caption=None, supports_streaming=True, thumb=None, attributes=None, progress_callback=None):
-    """Upload the same file with the same filename caption to user chat and dump channel."""
-    upload_kwargs = {
-        "caption": caption,
-        "supports_streaming": supports_streaming,
-        "thumb": thumb,
-        "attributes": attributes,
-    }
-    if progress_callback is not None:
-        upload_kwargs["progress_callback"] = progress_callback
-
-    # First deliver to the user's bot chat.
-    await bot.send_file(event.chat_id, file_path, **upload_kwargs)
-
-    # Then send a second copy to the configured dump channel.
-    dump_target = get_dump_channel_target()
-    if dump_target:
-        try:
-            same_numeric_chat = dump_target.lstrip("-").isdigit() and int(dump_target) == int(event.chat_id)
-            if not same_numeric_chat:
-                await bot.send_file(dump_target, file_path, **upload_kwargs)
-                logger.info("Backup uploaded to configured dump channel: %s", dump_target)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("User upload succeeded but dump-channel upload failed")
-
 MAX_CONCURRENT = bot_config.get("max_concurrent_downloads", 3)
 
 
@@ -1236,23 +1149,23 @@ async def cmd_start(event):
     if not await check_user(event):
         return
     welcome = (
-        "🔥 **Shitij OTT Downloader** 🔥\n\n"
-        "✅ **Supported OTTs & Sources:**\n"
-        "🎬 JioHotstar / Hotstar\n"
-        "🎭 YouTube\n"
-        "🎥 Instagram\n"
-        "🎬 Google Drive\n"
-        "🎞️ Gofile\n"
-        "❤️ Telegram Link Support (bot access required)\n"
-        "🍿 M3U8\n"
-        "🎬 Dailymotion\n"
-        "🎥 Bilibili\n"
-        "🎞️ Vimeo\n"
-        "🌐 Other public yt-dlp-supported sites\n\n"
-        "🎖️ **Multi Link Support** (up to 5 links per message)\n\n"
-        "✅ Movies & Series Supported (where available)\n"
-        "🚧 **Best version...**\n\n"
-        "Use `/plan` to check plans. For details, DM @Shitijbro."
+        "🚀 **MULTI VIDEO DOWNLOADER**\n\n"
+        "Send a supported video, episode, movie, or playlist link. "
+        "Choose your preferred quality and the bot will download and upload it.\n\n"
+        "🎬 **OTT & WEBSITE SUPPORT**\n"
+        "• SonyLIV\n"
+        "• GilliTV\n"
+        "• YouTube\n"
+        "• Google Drive\n"
+        "• Telegram posts (when accessible)\n"
+        "• M3U8 / HLS streams\n"
+        "• And more supported websites\n\n"
+        "✨ **Simple Steps**\n"
+        "1. Send your video or playlist link.\n"
+        "2. Select the available video quality.\n"
+        "3. Wait for the download and upload to complete.\n\n"
+        "📖 Send /help to see all commands.\n"
+        "💎 Send /plan for subscription details."
     )
     await event.reply(welcome, parse_mode="md")
 
@@ -1262,18 +1175,39 @@ async def cmd_help(event):
     if not await check_user(event):
         return
     await event.reply(
-        "📖 **ALLU OTT Downloader Help**\n\n"
-        "Send one or more HTTP/HTTPS video links, then choose a quality.\n"
-        "Use `/batch PLAYLIST_URL` for authorized playlists (one-by-one, best available quality).\n"
-        "Use `/record URL 00:00:10 Serial.Name.S01E05.Episode.Title` to save the first 10 seconds of an authorized video.\n"
-        "Uploads are delivered to the user chat and configured dump channel with the generated filename as the Telegram caption.\n\n"
-        "Sources include Hotstar, YouTube, Instagram, Google Drive, Gofile, "
-        "Telegram posts, M3U8, Dailymotion, Bilibili, Vimeo and other "
-        "websites supported by yt-dlp.\n\n"
-        "Telegram links work only when this bot can access the post. "
-        "Private posts require the bot to be a member. DRM-protected, "
-        "expired, region-blocked or login-restricted streams may not download.\n\n"
-        "Use `/plan` or contact @Shitijbro.",
+        "📚 **COMMAND GUIDE**\n\n"
+        "**USER COMMANDS**\n"
+        "`/start` — Open the bot welcome message.\n"
+        "`/help` — Show this command guide.\n"
+        "`/plan` — View subscription information.\n"
+        "`/setting` — Open download and file settings.\n"
+        "`/batch PLAYLIST_URL` — Download an accessible playlist one video at a time.\n"
+        "`/record URL 00:00:10 VIDEO_TITLE` — Save the first 10 seconds of an accessible video.\n\n"
+        "**HOW TO DOWNLOAD**\n"
+        "1. Send a supported video or episode link.\n"
+        "2. Choose one of the available qualities.\n"
+        "3. The bot downloads the video and uploads it to Telegram.\n\n"
+        "**SUPPORTED SOURCES**\n"
+        "SonyLIV, GilliTV, YouTube, Google Drive, Telegram posts, M3U8 / HLS, "
+        "and other supported websites. Availability depends on the link and extractor support.\n\n"
+        "**ADMIN COMMANDS**\n"
+        "`/stats` — View bot statistics.\n"
+        "`/addpaid USER_ID DAYS` — Give a user paid access for the specified number of days.\n"
+        "`/broadcast MESSAGE` — Send a message to bot users. You can also reply to a message with `/broadcast`.\n"
+        "`/ban USER_ID` — Ban a user.\n"
+        "`/unban USER_ID` — Unban a user.\n\n"
+        "**EXAMPLES**\n"
+        "`/batch https://example.com/playlist`\n"
+        "`/record https://example.com/video 00:00:10 My Video`\n"
+        "`/addpaid 123456789 30`\n"
+        "`/broadcast Bot maintenance at 10 PM`\n"
+        "`/ban 123456789`\n"
+        "`/unban 123456789`\n\n"
+        "**NOTE**\n"
+        "The bot must be able to access the link. Private posts, login requirements, "
+        "regional restrictions, expired links, DRM protection, or website changes "
+        "may prevent a download.\n\n"
+        "For subscription details, use `/plan` or contact @Shitijbro.",
         parse_mode="md",
     )
 
@@ -1443,20 +1377,6 @@ async def cmd_unban(event):
     await event.reply(f"\u2705 User `{target}` has been unbanned.")
 
 
-@bot.on(events.NewMessage(pattern=r"(?i)^/stop(?:@\w+)?$"))
-async def cmd_stop(event):
-    user_id = event.sender_id
-    tasks = list(active_tasks.get(user_id, set()))
-    current = asyncio.current_task()
-    tasks = [task for task in tasks if task is not current and not task.done()]
-    if not tasks:
-        await event.reply("ℹ️ कोई active download/upload नहीं चल रहा है।")
-        return
-    for task in tasks:
-        task.cancel()
-    await event.reply(f"🛑 {len(tasks)} active download/upload task(s) और batch queue रोक दी गई है।")
-
-
 # =========================================
 # Duration-limited recording command
 # =========================================
@@ -1497,7 +1417,6 @@ async def record_video(event):
             return
 
     status = await event.reply(f"🎥 **Recording segment:** {title}\n⏱ Duration: `{duration_text}`\n🔎 Extracting metadata...", parse_mode="md")
-    register_active_task(user_id)
     active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
     thumb_path = None
     result = None
@@ -1536,9 +1455,16 @@ async def record_video(event):
         except Exception:
             target_path = result.file_path
         actual_duration = min(seconds, int(info.duration or seconds)) if info.duration else seconds
+        caption = build_full_caption(title, "best", result.file_size, time.time() - record_started, url)
         attrs = [DocumentAttributeVideo(duration=max(1, actual_duration), w=max(1, int(info.width or 1920)), h=max(1, int(info.height or 1080)), supports_streaming=True)]
         await status.edit("📤 **Uploading recorded video with thumbnail...**", parse_mode="md")
-        await upload_to_user_and_dump(event, target_path, supports_streaming=True, thumb=thumb_path, attributes=attrs)
+        await bot.send_file(event.chat_id, target_path, caption=caption, parse_mode="md", supports_streaming=True, thumb=thumb_path, attributes=attrs)
+        dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
+        if dump_channel_id and int(dump_channel_id) != int(event.chat_id):
+            try:
+                await bot.send_file(int(dump_channel_id), target_path, caption=caption, parse_mode="md", supports_streaming=True, thumb=thumb_path, attributes=attrs)
+            except Exception:
+                logger.exception("Record dump-channel upload failed")
         db.update_download(db_id, "completed", result.file_size)
         await status.edit(f"✅ **Recording uploaded!**\n🎬 {title}\n⏱ Duration: `{duration_text}`\n📦 Size: {format_size(result.file_size)}", parse_mode="md")
         if dl_config.get("cleanup_after_upload", True):
@@ -1550,7 +1476,6 @@ async def record_video(event):
         if thumb_path:
             cleanup_file(thumb_path)
         active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
-        unregister_active_task(user_id)
 
 
 
@@ -1697,7 +1622,6 @@ async def process_batch_queue(event, url, entries, quality, status):
         parse_mode="md",
     )
 
-    register_active_task(user_id)
     active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
     completed = failed = 0
     settings = db.get_user_settings(user_id)
@@ -1745,16 +1669,27 @@ async def process_batch_queue(event, url, entries, quality, status):
                     target_path = result.file_path
 
                 episode_elapsed = time.time() - episode_started
+                caption = build_full_caption(info.title, actual_quality, result.file_size, episode_elapsed, item_url)
                 video_attrs = [DocumentAttributeVideo(
                     duration=max(0, int(info.duration or 0)),
                     w=max(1, int(info.width or 1920)),
                     h=max(1, int(info.height or 1080)),
                     supports_streaming=True,
                 )]
-                await upload_to_user_and_dump(
-                    event, target_path, supports_streaming=True,
-                    thumb=thumb_path, attributes=video_attrs,
+                await bot.send_file(
+                    event.chat_id, target_path, caption=caption, parse_mode="md",
+                    supports_streaming=True, thumb=thumb_path, attributes=video_attrs,
                 )
+
+                dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
+                if dump_channel_id and int(dump_channel_id) != int(event.chat_id):
+                    try:
+                        await bot.send_file(
+                            int(dump_channel_id), target_path, caption=caption, parse_mode="md",
+                            supports_streaming=True, thumb=thumb_path, attributes=video_attrs,
+                        )
+                    except Exception:
+                        logger.exception("Batch dump-channel upload failed for episode %s", index)
 
                 completed += 1
                 db.update_download(dl_id, "completed", result.file_size)
@@ -1785,7 +1720,6 @@ async def process_batch_queue(event, url, entries, quality, status):
         )
     finally:
         active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
-        unregister_active_task(user_id)
 
 
 @bot.on(events.CallbackQuery(pattern=rb"batchq\|(.+)"))
@@ -1975,7 +1909,6 @@ async def callback_download(event):
     video_info = pending["info"]
     thumbnail_path = pending.get("thumbnail_path")
 
-    register_active_task(user_id)
     active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
     settings = db.get_user_settings(user_id)
 
@@ -2105,14 +2038,20 @@ async def callback_download(event):
                 except Exception:
                     pass
 
+        # Always use the same full caption for single-link, batch and record uploads.
+        caption = build_full_caption(
+            video_info.title, quality_label, result.file_size, time.time() - start_time, url
+        )
+
         # Upload file directly using high-speed stream integration and embedding the converted, resized JPEG thumbnail!
-        await upload_to_user_and_dump(
-            event,
+        await bot.send_file(
+            event.chat_id,
             actual_upload_path,
-            caption=stylish_filename,
+            caption=caption,
+            parse_mode="md",
             supports_streaming=True,
             progress_callback=upload_progress,
-            thumb=thumbnail_path,
+            thumb=thumbnail_path,  # Successfully binds standard resized JPEG cover art directly into Telegram video player
             attributes=[
                 DocumentAttributeVideo(
                     duration=video_info.duration or 0,
@@ -2122,6 +2061,33 @@ async def callback_download(event):
                 )
             ],
         )
+
+        # Optional second upload to the configured Telegram dump/backup channel.
+        # Set download.dump_channel_id in config.yaml and add this bot as a channel admin.
+        dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
+        if dump_channel_id:
+            try:
+                dump_target = int(dump_channel_id)
+                if dump_target != int(event.chat_id):
+                    await bot.send_file(
+                        dump_target,
+                        actual_upload_path,
+                        caption=caption,
+                        parse_mode="md",
+                        supports_streaming=True,
+                        thumb=thumbnail_path,
+                        attributes=[
+                            DocumentAttributeVideo(
+                                duration=video_info.duration or 0,
+                                w=max(1, int(getattr(video_info, "width", 1920) or 1920)),
+                                h=max(1, int(getattr(video_info, "height", 1080) or 1080)),
+                                supports_streaming=True,
+                            )
+                        ],
+                    )
+                    logger.info("Backup uploaded to configured dump channel.")
+            except Exception as dump_error:
+                logger.exception("User upload succeeded but dump-channel backup failed: %s", dump_error)
 
         elapsed = time.time() - start_time
         await event.edit(
@@ -2149,7 +2115,6 @@ async def callback_download(event):
 
     finally:
         active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
-        unregister_active_task(user_id)
         if hasattr(bot, "_pending_urls") and msg_id in bot._pending_urls:
             del bot._pending_urls[msg_id]
         if thumbnail_path:
