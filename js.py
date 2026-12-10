@@ -1729,16 +1729,38 @@ async def batch_playlist(event):
         return
 
     if extract_error or not entries:
-        await status.edit("❌ " + (extract_error or "No downloadable entries found."))
+        if get_source_tag(url) == "SONYLIV":
+            await status.edit(
+                "❌ **SonyLIV show page did not provide a downloadable playlist.**\n\n"
+                "This `/shows/...` page is a series landing page, not necessarily an episode playlist exposed by yt-dlp. "
+                "Send an individual episode URL or a season/playlist URL that the extractor can read. "
+                "The bot cannot bypass login, regional restrictions, or DRM."
+            )
+        else:
+            await status.edit("❌ " + (extract_error or "No downloadable entries found."))
         return
 
     if not (queued and queued.get("url") == url):
-        # Detect the available resolutions before downloading anything; user chooses once for the queue.
+        # Cache metadata while discovering qualities. Reusing it avoids a second
+        # extractor request for every item after the user selects a quality.
         detected = set()
-        for item_url, _listed_title in entries:
-            meta, _meta_err = await downloader.get_info(item_url)
+        metadata_cache = {}
+        for scan_index, (item_url, _listed_title) in enumerate(entries, 1):
+            try:
+                await status.edit(
+                    f"📃 **Playlist detected: {len(entries)} videos**\n"
+                    f"🔎 Checking formats: {scan_index}/{len(entries)}\n"
+                    f"⏳ Please wait while available qualities are detected...",
+                    parse_mode="md",
+                )
+            except Exception:
+                pass
+            meta, meta_err = await downloader.get_info(item_url)
             if meta:
+                metadata_cache[item_url] = meta
                 detected.update(fmt.get("label") for fmt in meta.formats if fmt.get("label"))
+            else:
+                logger.warning("Batch format detection failed for %s: %s", item_url, meta_err)
         quality_options = sorted(detected, key=lambda q: int(q[:-1]) if q[:-1].isdigit() else 0, reverse=True)
         if not quality_options:
             quality_options = ["best"]
@@ -1746,17 +1768,24 @@ async def batch_playlist(event):
         qbuttons.append([Button.inline("🏆 Best available", data=b"batchq|best")])
         prompt = await status.edit(
             f"📃 **Playlist detected: {len(entries)} videos**\n"
-            f"🔎 Available qualities: {', '.join(quality_options[:8]) or 'Best available'}\n\n"
+            f"🔎 Available qualities: {', '.join(quality_options[:8]) or 'Best available'}\n"
+            f"✅ Metadata ready: {len(metadata_cache)}/{len(entries)}\n\n"
             "Choose quality. Downloads will start one-by-one after selection.",
             buttons=qbuttons, parse_mode="md")
         if not hasattr(bot, "_pending_batches"):
             bot._pending_batches = {}
-        bot._pending_batches[prompt.id] = {"url": url, "entries": entries, "user_id": user_id}
+        bot._pending_batches[prompt.id] = {
+            "url": url, "entries": entries, "user_id": user_id,
+            "metadata_cache": metadata_cache,
+        }
         return
 
-    await process_batch_queue(event, url, entries, (queued or {}).get("quality", "best"), status)
+    await process_batch_queue(
+        event, url, entries, (queued or {}).get("quality", "best"), status,
+        metadata_cache=(queued or {}).get("metadata_cache"),
+    )
 
-async def process_batch_queue(event, url, entries, quality, status):
+async def process_batch_queue(event, url, entries, quality, status, metadata_cache=None):
     user_id = event.sender_id
     count = len(entries)
     if not has_unlimited_access(user_id):
@@ -1789,10 +1818,24 @@ async def process_batch_queue(event, url, entries, quality, status):
                     f"✅ Completed: {completed} | ❌ Failed: {failed}",
                     parse_mode="md",
                 )
-                info, err = await downloader.get_info(item_url)
+                info = (metadata_cache or {}).get(item_url)
+                err = None
+                if not info:
+                    info, err = await downloader.get_info(item_url)
                 if not info:
                     failed += 1
                     logger.warning("Batch metadata failed for %s: %s", item_url, err)
+                    try:
+                        await status.edit(
+                            f"📃 **Playlist processing**\n"
+                            f"▶️ Episode {index}/{count} — metadata failed\n"
+                            f"❌ Reason: `{strip_ansi(str(err or 'Unknown metadata error'))[:180]}`\n"
+                            f"✅ Completed: {completed} | ❌ Failed: {failed}\n"
+                            f"⏳ Remaining: {count-index}",
+                            parse_mode="md",
+                        )
+                    except Exception:
+                        pass
                     continue
 
                 episode_started = time.time()
@@ -1803,6 +1846,17 @@ async def process_batch_queue(event, url, entries, quality, status):
                 if not result.success or not result.file_path or not os.path.isfile(result.file_path):
                     failed += 1
                     db.update_download(dl_id, "failed")
+                    try:
+                        await status.edit(
+                            f"📃 **Playlist processing**\n"
+                            f"▶️ Episode {index}/{count} — download failed\n"
+                            f"❌ Reason: `{strip_ansi(str(result.error or 'No output file'))[:180]}`\n"
+                            f"✅ Completed: {completed} | ❌ Failed: {failed}\n"
+                            f"⏳ Remaining: {count-index}",
+                            parse_mode="md",
+                        )
+                    except Exception:
+                        pass
                     continue
                 if not thumb_path:
                     thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"batch_{index}_{int(time.time())}")
@@ -1870,13 +1924,18 @@ async def batch_quality_selected(event):
     quality = event.pattern_match.group(1).decode()
     entries = pending["entries"]
     url = pending["url"]
+    metadata_cache = pending.get("metadata_cache", {})
+    getattr(bot, "_pending_batches", {}).pop(event.message_id, None)
     await event.answer(f"Selected {quality}")
     await event.edit(f"🎞 **Quality selected:** {quality}\n📥 Starting sequential downloads...", buttons=None, parse_mode="md")
     class BatchEvent:
         sender_id = user_id
         chat_id = event.chat_id
         sender = awaitable_sender = event.sender
-    await process_batch_queue(BatchEvent(), url, entries, quality, event.message)
+    await process_batch_queue(
+        BatchEvent(), url, entries, quality, event.message,
+        metadata_cache=metadata_cache,
+    )
 
 
 @bot.on(events.NewMessage(func=lambda e: e.is_private and bool(e.raw_text) and not e.raw_text.startswith("/")))
