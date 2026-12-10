@@ -1232,6 +1232,19 @@ async def upload_to_user_and_dump(event, file_path, *, caption=None, supports_st
     same_numeric_chat = bool(dump_target and isinstance(dump_target, int) and dump_target == int(event.chat_id))
 
     try:
+        # Send the page artwork as a separate photo: Telegram may generate the
+        # inline video poster from the video stream and ignore custom thumbs.
+        if total_parts == 1 and thumb and os.path.isfile(thumb):
+            try:
+                await bot.send_file(event.chat_id, thumb, force_document=False)
+            except Exception:
+                logger.exception("Could not send the page thumbnail photo to the user")
+            if dump_target and not same_numeric_chat:
+                try:
+                    await bot.send_file(dump_target, thumb, force_document=False)
+                except Exception:
+                    logger.exception("Could not send the page thumbnail photo to the dump channel")
+
         for index, part_path in enumerate(parts, 1):
             part_caption = caption if total_parts == 1 else f"{caption}\n\n📦 Part {index}/{total_parts}\nℹ️ Join all parts in order to restore the original video."
             upload_kwargs = {
