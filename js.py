@@ -11,7 +11,8 @@ import ipaddress
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
+from html import unescape
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -315,6 +316,33 @@ def strip_ansi(text: str) -> str:
     """Strip ANSI color/escape codes from text."""
     ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
     return ansi_escape.sub('', text)
+
+def extract_page_thumbnail_url(page_url: str) -> str:
+    """Get the Open Graph/Twitter preview image shown when the page link is shared."""
+    if not page_url:
+        return ""
+    try:
+        import urllib.request
+        request = urllib.request.Request(
+            page_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"},
+        )
+        with urllib.request.urlopen(request, timeout=12) as response:
+            html_text = response.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+        tags = re.findall(r"<meta\b[^>]*>", html_text, flags=re.IGNORECASE)
+        wanted = {"og:image", "og:image:url", "twitter:image", "twitter:image:src"}
+        for tag in tags:
+            key_match = re.search(r"(?:property|name)\s*=\s*['\"]([^'\"]+)['\"]", tag, re.IGNORECASE)
+            value_match = re.search(r"content\s*=\s*['\"]([^'\"]+)['\"]", tag, re.IGNORECASE)
+            if key_match and value_match and key_match.group(1).lower() in wanted:
+                image_url = unescape(value_match.group(1).strip())
+                if image_url.startswith("//"):
+                    image_url = "https:" + image_url
+                return urljoin(page_url, image_url)
+    except Exception as exc:
+        logger.debug("Page preview thumbnail extraction failed for %s: %s", page_url, exc)
+    return ""
+
 
 async def download_thumbnail(url: str, output_dir: str, video_id: str) -> Optional[str]:
     """Download video thumbnail, bypass blocks, and convert WebP/PNG directly to clean Telegram-compatible JPEG."""
@@ -844,10 +872,12 @@ class VideoDownloader:
                     normalized_title = normalize_media_title(
                         info.get("title", "Unknown"), url=url, metadata=info
                     )
+                    # Prefer the page's own shared-link artwork over a generic extractor frame.
+                    page_thumbnail = extract_page_thumbnail_url(url)
                     v_info = VideoInfo(
                         title=normalized_title,
                         duration=info.get("duration", 0),
-                        thumbnail=info.get("thumbnail", ""),
+                        thumbnail=page_thumbnail or info.get("thumbnail", ""),
                         url=url,
                         formats=unique_formats,
                         description=info.get("description", "")[:300],
