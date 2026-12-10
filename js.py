@@ -933,20 +933,17 @@ class VideoDownloader:
                     opts["format"] = "best[ext=mp4]/best"
                     logger.warning("FFmpeg missing. Downloading direct pre-merged video stream.")
                 elif quality == "best":
-                    if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-                        opts["format"] = f"bestvideo+bestaudio{audio_selector}/bestvideo+bestaudio/best"
-                    else:
-                        opts["format"] = f"bestvideo[ext=mp4]+bestaudio{audio_selector}[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
-                elif quality.endswith("p"):
-                    height = quality.replace("p", "")
-                    if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-                        opts["format"] = f"bestvideo[height<={height}]+bestaudio{audio_selector}/best[height<={height}]/best"
-                    else:
-                        opts["format"] = (
-                            f"bestvideo[height<={height}][ext=mp4]+bestaudio{audio_selector}[ext=m4a]/"
-                            f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
-                            f"best[height<={height}][ext=mp4]/best"
-                        )
+                    # Do not force MP4/M4A at selection time: many legitimate HLS/OTT
+                    # streams use different container extensions. yt-dlp/FFmpeg can
+                    # merge the best compatible streams into the requested MP4 output.
+                    opts["format"] = f"bestvideo+bestaudio{audio_selector}/bestvideo+bestaudio/best"
+                elif quality.endswith("p") and quality[:-1].isdigit():
+                    height = quality[:-1]
+                    # Keep the resolution cap but allow any source container (including HLS).
+                    opts["format"] = (
+                        f"bestvideo[height<={height}]+bestaudio{audio_selector}/"
+                        f"best[height<={height}]/best"
+                    )
                 else:
                     opts["format"] = "best[ext=mp4]/best"
 
@@ -1740,70 +1737,151 @@ async def batch_playlist(event):
             await status.edit("❌ " + (extract_error or "No downloadable entries found."))
         return
 
+    skipped_metadata = 0
     if not (queued and queued.get("url") == url):
-        # Cache metadata while discovering qualities. Reusing it avoids a second
-        # extractor request for every item after the user selects a quality.
+        # Preflight each playlist entry once. Only entries with readable metadata
+        # are offered for download; failed entries are reported instead of leaving
+        # the user stuck at "Starting sequential downloads...".
         detected = set()
         metadata_cache = {}
-        for scan_index, (item_url, _listed_title) in enumerate(entries, 1):
+        metadata_failures = []
+        original_count = len(entries)
+        for scan_index, (item_url, listed_title) in enumerate(entries, 1):
             try:
                 await status.edit(
-                    f"📃 **Playlist detected: {len(entries)} videos**\n"
-                    f"🔎 Checking formats: {scan_index}/{len(entries)}\n"
-                    f"⏳ Please wait while available qualities are detected...",
+                    f"📃 **Playlist detected: {original_count} videos**\n"
+                    f"🔎 Checking episode {scan_index}/{original_count}: {listed_title[:70]}\n"
+                    "⏳ Checking available formats...",
                     parse_mode="md",
                 )
             except Exception:
                 pass
-            meta, meta_err = await downloader.get_info(item_url)
+            try:
+                meta, meta_err = await asyncio.wait_for(downloader.get_info(item_url), timeout=90)
+            except asyncio.TimeoutError:
+                meta, meta_err = None, "Metadata check timed out after 90 seconds."
+            except Exception as scan_exc:
+                meta, meta_err = None, str(scan_exc)
             if meta:
                 metadata_cache[item_url] = meta
                 detected.update(fmt.get("label") for fmt in meta.formats if fmt.get("label"))
             else:
-                logger.warning("Batch format detection failed for %s: %s", item_url, meta_err)
+                reason = strip_ansi(str(meta_err or "Unknown metadata error"))[:220]
+                metadata_failures.append((listed_title, reason))
+                logger.warning("Batch preflight failed for %s: %s", item_url, reason)
+
+        skipped_metadata = len(metadata_failures)
+        entries = [(item_url, title) for item_url, title in entries if item_url in metadata_cache]
+        if not entries:
+            reasons = "\n".join(f"• {title[:55]}: {reason}" for title, reason in metadata_failures[:4])
+            sony_hint = (
+                "\n\nSonyLIV `/shows/...` links are series pages. If SonyLIV/yt-dlp does not expose episode URLs, "
+                "send a supported individual episode or season playlist URL. DRM/login restrictions cannot be bypassed."
+                if get_source_tag(url) == "SONYLIV" else ""
+            )
+            await status.edit(
+                f"❌ **No playlist episodes had readable video metadata.**\n"
+                f"Checked: {original_count} | Ready: 0 | Failed: {skipped_metadata}\n\n"
+                f"{reasons or 'The extractor returned no usable episode metadata.'}{sony_hint}",
+                parse_mode="md",
+            )
+            return
+
         quality_options = sorted(detected, key=lambda q: int(q[:-1]) if q[:-1].isdigit() else 0, reverse=True)
         if not quality_options:
             quality_options = ["best"]
         qbuttons = [[Button.inline(f"🎞 {q}", data=f"batchq|{q}".encode())] for q in quality_options[:8]]
         qbuttons.append([Button.inline("🏆 Best available", data=b"batchq|best")])
-        prompt = await status.edit(
-            f"📃 **Playlist detected: {len(entries)} videos**\n"
-            f"🔎 Available qualities: {', '.join(quality_options[:8]) or 'Best available'}\n"
-            f"✅ Metadata ready: {len(metadata_cache)}/{len(entries)}\n\n"
-            "Choose quality. Downloads will start one-by-one after selection.",
-            buttons=qbuttons, parse_mode="md")
+        skip_note = f"\n⚠️ Skipped before download: {skipped_metadata}" if skipped_metadata else ""
+        first_url, first_title = entries[0]
+        first_info = metadata_cache.get(first_url)
+        # Use the real thumbnail extracted from the first playable item, matching
+        # the single-link quality menu. Never substitute an unrelated poster.
+        preview_thumb = None
+        if first_info and first_info.thumbnail:
+            try:
+                preview_thumb = await download_thumbnail(
+                    first_info.thumbnail, downloader.output_dir,
+                    first_info.video_id or "batch_preview",
+                )
+            except Exception as thumb_exc:
+                logger.warning("Batch preview thumbnail unavailable: %s", thumb_exc)
+
+        quality_caption = (
+            f"🎬 **{(first_info.title if first_info else first_title)[:120]}**\n\n"
+            f"📃 **Playlist detected:** {original_count} videos\n"
+            f"✅ Ready: {len(entries)} | ❌ Metadata failed: {skipped_metadata}\n"
+            f"🎞 **Available qualities:** {', '.join(quality_options[:8]) or 'Best available'}"
+            f"{skip_note}\n\n"
+            "👇 **Choose a quality to start automatic sequential downloading and uploading.**"
+        )
+        prompt = None
+        try:
+            if preview_thumb and os.path.isfile(preview_thumb):
+                prompt = await bot.send_file(
+                    event.chat_id, file=preview_thumb, caption=quality_caption,
+                    buttons=qbuttons, parse_mode="md",
+                )
+                try:
+                    await status.delete()
+                except Exception:
+                    pass
+            else:
+                prompt = await status.edit(quality_caption, buttons=qbuttons, parse_mode="md")
+        except Exception as preview_exc:
+            logger.warning("Could not send batch thumbnail quality menu: %s", preview_exc)
+            prompt = await status.edit(quality_caption, buttons=qbuttons, parse_mode="md")
+        finally:
+            if preview_thumb:
+                cleanup_file(preview_thumb)
+
         if not hasattr(bot, "_pending_batches"):
             bot._pending_batches = {}
         bot._pending_batches[prompt.id] = {
             "url": url, "entries": entries, "user_id": user_id,
-            "metadata_cache": metadata_cache,
+            "metadata_cache": metadata_cache, "skipped_metadata": skipped_metadata,
         }
         return
 
     await process_batch_queue(
         event, url, entries, (queued or {}).get("quality", "best"), status,
         metadata_cache=(queued or {}).get("metadata_cache"),
+        skipped_metadata=(queued or {}).get("skipped_metadata", 0),
     )
 
-async def process_batch_queue(event, url, entries, quality, status, metadata_cache=None):
+async def process_batch_queue(event, url, entries, quality, status, metadata_cache=None, skipped_metadata=0):
     user_id = event.sender_id
     count = len(entries)
-    if not has_unlimited_access(user_id):
-        allowed, remaining = db.reserve_daily_tasks(user_id, count, FREE_DAILY_TASKS)
-        if not allowed:
-            await status.edit(
-                f"🔒 Playlist has {count} items, but your free daily allowance is not enough.\n"
-                "Check /plan or contact the owner for a paid plan."
-            )
-            return
+    if not count:
+        await status.edit("❌ No episodes are ready to download. Send a supported episode or playlist URL.")
+        return
 
-    await status.edit(
-        f"📃 **Playlist detected: {count} videos**\n"
-        f"📥 Queue: {count} episodes\n"
-        f"🎞 Quality: {quality}\n\n"
-        "Starting one-by-one processing...",
-        parse_mode="md",
-    )
+    try:
+        if not has_unlimited_access(user_id):
+            allowed, remaining = db.reserve_daily_tasks(user_id, count, FREE_DAILY_TASKS)
+            if not allowed:
+                await status.edit(
+                    f"🔒 **Daily task limit reached.**\n"
+                    f"Ready episodes: {count} | Free tasks remaining: {remaining}\n"
+                    "Check /plan or contact the owner for a paid plan.",
+                    parse_mode="md",
+                )
+                return
+
+        await status.edit(
+            f"📃 **Playlist ready: {count} videos**\n"
+            f"🎞 Quality: {quality}\n"
+            f"⏭ Skipped at metadata check: {skipped_metadata}\n"
+            "📥 Starting sequential downloads...",
+            parse_mode="md",
+        )
+    except Exception as setup_exc:
+        logger.exception("Batch setup failed for user %s", user_id)
+        try:
+            await status.edit(f"❌ Batch could not start: `{strip_ansi(str(setup_exc))[:250]}`", parse_mode="md")
+        except Exception:
+            pass
+        return
 
     register_active_task(user_id)
     active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
@@ -1811,58 +1889,61 @@ async def process_batch_queue(event, url, entries, quality, status, metadata_cac
     settings = db.get_user_settings(user_id)
     try:
         for index, (item_url, listed_title) in enumerate(entries, 1):
+            dl_id = None
+            thumb_path = None
+            target_path = None
             try:
                 await status.edit(
-                    f"📃 **Playlist: {count} videos**\n"
-                    f"▶️ Episode {index}/{count} → Extracting metadata...\n"
+                    f"📃 **Playlist: {count} ready videos**\n"
+                    f"▶️ Episode {index}/{count}: {listed_title[:70]}\n"
+                    "🔎 Preparing download...\n"
                     f"✅ Completed: {completed} | ❌ Failed: {failed}",
                     parse_mode="md",
                 )
                 info = (metadata_cache or {}).get(item_url)
                 err = None
                 if not info:
-                    info, err = await downloader.get_info(item_url)
+                    try:
+                        info, err = await asyncio.wait_for(downloader.get_info(item_url), timeout=90)
+                    except asyncio.TimeoutError:
+                        err = "Metadata check timed out after 90 seconds."
                 if not info:
                     failed += 1
-                    logger.warning("Batch metadata failed for %s: %s", item_url, err)
-                    try:
-                        await status.edit(
-                            f"📃 **Playlist processing**\n"
-                            f"▶️ Episode {index}/{count} — metadata failed\n"
-                            f"❌ Reason: `{strip_ansi(str(err or 'Unknown metadata error'))[:180]}`\n"
-                            f"✅ Completed: {completed} | ❌ Failed: {failed}\n"
-                            f"⏳ Remaining: {count-index}",
-                            parse_mode="md",
-                        )
-                    except Exception:
-                        pass
+                    reason = strip_ansi(str(err or "No metadata returned"))[:180]
+                    logger.warning("Batch metadata failed for %s: %s", item_url, reason)
+                    await status.edit(
+                        f"📃 **Playlist processing**\n▶️ Episode {index}/{count} — metadata failed\n"
+                        f"❌ Reason: `{reason}`\n✅ Completed: {completed} | ❌ Failed: {failed}\n"
+                        f"⏳ Remaining: {count-index}", parse_mode="md")
                     continue
 
                 episode_started = time.time()
-                selected_quality = quality
-                dl_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), item_url, info.title, selected_quality)
+                dl_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), item_url, info.title, quality)
                 thumb_path = await download_thumbnail(info.thumbnail, downloader.output_dir, info.video_id or f"batch_{index}")
-                result = await downloader.download(item_url, quality=selected_quality, preferred_lang=settings.get("audio_language", "auto"))
+                await status.edit(
+                    f"📥 **Downloading episode {index}/{count}**\n"
+                    f"🎬 {info.title[:100]}\n🎞 Quality: {quality}\n"
+                    f"✅ Completed: {completed} | ❌ Failed: {failed}", parse_mode="md")
+                result = await downloader.download(
+                    item_url, quality=quality,
+                    preferred_lang=settings.get("audio_language", "auto"),
+                )
                 if not result.success or not result.file_path or not os.path.isfile(result.file_path):
                     failed += 1
-                    db.update_download(dl_id, "failed")
-                    try:
-                        await status.edit(
-                            f"📃 **Playlist processing**\n"
-                            f"▶️ Episode {index}/{count} — download failed\n"
-                            f"❌ Reason: `{strip_ansi(str(result.error or 'No output file'))[:180]}`\n"
-                            f"✅ Completed: {completed} | ❌ Failed: {failed}\n"
-                            f"⏳ Remaining: {count-index}",
-                            parse_mode="md",
-                        )
-                    except Exception:
-                        pass
+                    if dl_id is not None:
+                        db.update_download(dl_id, "failed")
+                    reason = strip_ansi(str(result.error or "No output file was created"))[:200]
+                    logger.warning("Batch download failed for %s: %s", item_url, reason)
+                    await status.edit(
+                        f"📃 **Playlist processing**\n▶️ Episode {index}/{count} — download failed\n"
+                        f"❌ Reason: `{reason}`\n✅ Completed: {completed} | ❌ Failed: {failed}\n"
+                        f"⏳ Remaining: {count-index}", parse_mode="md")
                     continue
+
                 if not thumb_path:
                     thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"batch_{index}_{int(time.time())}")
-
                 extension = os.path.splitext(result.file_path)[1].lstrip(".") or settings.get("format_preference", "mp4") or "mp4"
-                actual_quality = selected_quality if selected_quality != "best" else (f"{info.height}p" if info.height else "best")
+                actual_quality = quality if quality != "best" else (f"{info.height}p" if info.height else "best")
                 filename = generate_stylish_filename(info.title, actual_quality, extension, url=item_url)
                 target_path = os.path.join(downloader.output_dir, filename)
                 try:
@@ -1870,45 +1951,53 @@ async def process_batch_queue(event, url, entries, quality, status, metadata_cac
                 except Exception:
                     target_path = result.file_path
 
-                episode_elapsed = time.time() - episode_started
                 video_attrs = [DocumentAttributeVideo(
                     duration=max(0, int(info.duration or 0)),
                     w=max(1, int(info.width or 1920)),
                     h=max(1, int(info.height or 1080)),
                     supports_streaming=True,
                 )]
+                await status.edit(
+                    f"📤 **Uploading episode {index}/{count}**\n🎬 {filename}\n"
+                    f"📦 Size: {format_size(os.path.getsize(target_path))}\n"
+                    f"✅ Completed: {completed} | ❌ Failed: {failed}", parse_mode="md")
                 await upload_to_user_and_dump(
                     event, target_path, caption=filename, supports_streaming=True,
                     thumb=thumb_path, attributes=video_attrs,
                 )
-
                 completed += 1
-                db.update_download(dl_id, "completed", result.file_size)
+                if dl_id is not None:
+                    db.update_download(dl_id, "completed", result.file_size)
                 if dl_config.get("cleanup_after_upload", True):
                     cleanup_file(target_path)
                 if thumb_path:
                     cleanup_file(thumb_path)
+                logger.info("Batch episode uploaded successfully: %s", filename)
             except Exception as item_exc:
                 failed += 1
                 logger.exception("Batch episode %s failed: %s", index, item_exc)
-                # Continue with the next entry; one failure does not abort the queue.
-
-            try:
-                await status.edit(
-                    f"📃 **Playlist processing**\n"
-                    f"▶️ Episode {index}/{count}\n"
-                    f"✅ Completed: {completed}\n❌ Failed: {failed}\n"
-                    f"⏳ Remaining: {count-index}",
-                    parse_mode="md",
-                )
-            except Exception:
-                pass
+                if dl_id is not None:
+                    try:
+                        db.update_download(dl_id, "failed")
+                    except Exception:
+                        logger.exception("Could not update failed download record")
+                for leftover in (thumb_path,):
+                    if leftover:
+                        cleanup_file(leftover)
+                try:
+                    await status.edit(
+                        f"📃 **Playlist processing**\n▶️ Episode {index}/{count} — processing error\n"
+                        f"❌ Reason: `{strip_ansi(str(item_exc))[:180]}`\n"
+                        f"✅ Completed: {completed} | ❌ Failed: {failed}\n⏳ Remaining: {count-index}",
+                        parse_mode="md")
+                except Exception:
+                    pass
 
         await status.edit(
-            f"🏁 **Batch finished!**\n\n📃 Total: {count}\n"
-            f"✅ Completed: {completed}\n❌ Failed: {failed}",
-            parse_mode="md",
-        )
+            f"🏁 **Batch finished!**\n\n📃 Ready: {count}\n"
+            f"⏭ Skipped at metadata check: {skipped_metadata}\n"
+            f"✅ Uploaded: {completed}\n❌ Failed during processing: {failed}",
+            parse_mode="md",)
     finally:
         active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
         unregister_active_task(user_id)
@@ -1925,17 +2014,25 @@ async def batch_quality_selected(event):
     entries = pending["entries"]
     url = pending["url"]
     metadata_cache = pending.get("metadata_cache", {})
+    skipped_metadata = pending.get("skipped_metadata", 0)
     getattr(bot, "_pending_batches", {}).pop(event.message_id, None)
     await event.answer(f"Selected {quality}")
-    await event.edit(f"🎞 **Quality selected:** {quality}\n📥 Starting sequential downloads...", buttons=None, parse_mode="md")
+    await event.edit(f"🎞 **Quality selected:** {quality}\n🔄 Preparing batch queue...", buttons=None, parse_mode="md")
     class BatchEvent:
         sender_id = user_id
         chat_id = event.chat_id
-        sender = awaitable_sender = event.sender
-    await process_batch_queue(
-        BatchEvent(), url, entries, quality, event.message,
-        metadata_cache=metadata_cache,
-    )
+        sender = event.sender
+    try:
+        await process_batch_queue(
+            BatchEvent(), url, entries, quality, event.message,
+            metadata_cache=metadata_cache, skipped_metadata=skipped_metadata,
+        )
+    except Exception as callback_exc:
+        logger.exception("Batch callback failed for user %s", user_id)
+        try:
+            await event.edit(f"❌ **Batch stopped due to an unexpected error:**\n`{strip_ansi(str(callback_exc))[:250]}`", buttons=None, parse_mode="md")
+        except Exception:
+            pass
 
 
 @bot.on(events.NewMessage(func=lambda e: e.is_private and bool(e.raw_text) and not e.raw_text.startswith("/")))
