@@ -1222,7 +1222,7 @@ def split_file_for_telegram(file_path: str, part_size: int = TELEGRAM_PART_SIZE)
     return parts
 
 
-async def upload_to_user_and_dump(event, file_path, *, caption=None, supports_streaming=True, thumb=None, attributes=None, progress_callback=None):
+async def upload_to_user_and_dump(event, file_path, *, caption=None, preview_caption=None, supports_streaming=True, thumb=None, attributes=None, progress_callback=None):
     """Upload one file or automatically split oversized files into ordered Telegram parts."""
     if caption is None:
         caption = os.path.basename(file_path)
@@ -1236,12 +1236,18 @@ async def upload_to_user_and_dump(event, file_path, *, caption=None, supports_st
         # inline video poster from the video stream and ignore custom thumbs.
         if total_parts == 1 and thumb and os.path.isfile(thumb):
             try:
-                await bot.send_file(event.chat_id, thumb, force_document=False)
+                await bot.send_file(
+                    event.chat_id, thumb, force_document=False,
+                    caption=preview_caption or "🎬 Video thumbnail",
+                )
             except Exception:
                 logger.exception("Could not send the page thumbnail photo to the user")
             if dump_target and not same_numeric_chat:
                 try:
-                    await bot.send_file(dump_target, thumb, force_document=False)
+                    await bot.send_file(
+                        dump_target, thumb, force_document=False,
+                        caption=preview_caption or "🎬 Video thumbnail",
+                    )
                 except Exception:
                     logger.exception("Could not send the page thumbnail photo to the dump channel")
 
@@ -1657,7 +1663,11 @@ async def record_video(event):
         actual_duration = min(seconds, int(info.duration or seconds)) if info.duration else seconds
         attrs = [DocumentAttributeVideo(duration=max(1, actual_duration), w=max(1, int(info.width or 1920)), h=max(1, int(info.height or 1080)), supports_streaming=True)]
         await status.edit("📤 **Uploading recorded video with thumbnail...**", parse_mode="md")
-        await upload_to_user_and_dump(event, target_path, caption=safe_name, supports_streaming=True, thumb=thumb_path, attributes=attrs)
+        await upload_to_user_and_dump(
+            event, target_path, caption=safe_name,
+            preview_caption=f"🎬 {safe_name}",
+            supports_streaming=True, thumb=thumb_path, attributes=attrs,
+        )
         db.update_download(db_id, "completed", result.file_size)
         await status.edit(f"✅ **Recording uploaded!**\n🎬 {title}\n⏱ Duration: `{duration_text}`\n📦 Size: {format_size(result.file_size)}", parse_mode="md")
         if dl_config.get("cleanup_after_upload", True):
@@ -2005,8 +2015,12 @@ async def process_batch_queue(event, url, entries, quality, status, metadata_cac
                     f"📦 Size: {format_size(os.path.getsize(target_path))}\n"
                     f"✅ Completed: {completed} | ❌ Failed: {failed}", parse_mode="md")
                 await upload_to_user_and_dump(
-                    event, target_path, caption=filename, supports_streaming=True,
-                    thumb=thumb_path, attributes=video_attrs,
+                    event, target_path, caption=filename,
+                    preview_caption=(
+                        f"🎬 {info.title}\n📊 Quality: {quality_label}\n"
+                        f"📦 Size: {format_size(result.file_size)}"
+                    ),
+                    supports_streaming=True, thumb=thumb_path, attributes=video_attrs,
                 )
                 completed += 1
                 if dl_id is not None:
@@ -2379,6 +2393,10 @@ async def callback_download(event):
             event,
             actual_upload_path,
             caption=stylish_filename,
+            preview_caption=(
+                f"🎬 {video_info.title}\n📊 Quality: {quality_label}\n"
+                f"📦 Size: {format_size(result.file_size)}"
+            ),
             supports_streaming=True,
             progress_callback=upload_progress,
             thumb=thumbnail_path,
