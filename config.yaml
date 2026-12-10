@@ -8,13 +8,13 @@ download:
   max_file_size_mb: 2000
   default_quality: "best"
   cleanup_after_upload: true
-  dump_channel_id: null  # Set your private dump channel ID (e.g. -1005985414154)
+  dump_channel_id: -1005985414154
   proxy: ""
-  cookiefile: "cookies.txt"  # Generic fallback; platform files are auto-detected first
-  cookies_dir: "."  # Folder containing youtube_cookies.txt, Vimeo_cookies.txt, dailymotion_cookies.txt
+  cookiefile: "cookies.txt"
+  cookies_dir: "."
 
 bot:
-  owner_id: 0  # Replace 0 with your Telegram numeric user ID
+  owner_id: 0
   required_channels:
     - "@Shitijbrobots"
     - "@ShitijRips"
