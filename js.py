@@ -2017,14 +2017,25 @@ async def batch_quality_selected(event):
     skipped_metadata = pending.get("skipped_metadata", 0)
     getattr(bot, "_pending_batches", {}).pop(event.message_id, None)
     await event.answer(f"Selected {quality}")
-    await event.edit(f"🎞 **Quality selected:** {quality}\n🔄 Preparing batch queue...", buttons=None, parse_mode="md")
+    # CallbackQuery events do not expose a consistent `.message` attribute
+    # across Telethon versions. Capture the Message returned by edit() and
+    # pass that concrete message as the queue status object.
+    status_message = await event.edit(
+        f"🎞 **Quality selected:** {quality}\n🔄 Preparing batch queue...",
+        buttons=None,
+        parse_mode="md",
+    )
+    if status_message is None:
+        status_message = await event.get_message()
+
     class BatchEvent:
         sender_id = user_id
         chat_id = event.chat_id
         sender = event.sender
+
     try:
         await process_batch_queue(
-            BatchEvent(), url, entries, quality, event.message,
+            BatchEvent(), url, entries, quality, status_message,
             metadata_cache=metadata_cache, skipped_metadata=skipped_metadata,
         )
     except Exception as callback_exc:
