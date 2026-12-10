@@ -2064,7 +2064,7 @@ async def callback_download(event):
 
         # Optional second upload to the configured Telegram dump/backup channel.
         # Set download.dump_channel_id in config.yaml and add this bot as a channel admin.
-        dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("dump_channel_id")
+        dump_channel_id = dl_config.get("dump_channel_id") or bot_config.get("-1005985414154")
         if dump_channel_id:
             try:
                 dump_target = int(dump_channel_id)
