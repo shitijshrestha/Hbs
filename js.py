@@ -498,6 +498,15 @@ class Database:
                     PRIMARY KEY (user_id, usage_date)
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS saved_playlists (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL UNIQUE,
+                    added_by INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
             conn.commit()
         logger.info("Database initialized successfully.")
 
@@ -557,6 +566,23 @@ class Database:
             conn.execute("INSERT INTO daily_usage(user_id, usage_date, task_count) VALUES(?,?,?) ON CONFLICT(user_id, usage_date) DO UPDATE SET task_count=task_count+excluded.task_count", (user_id, today, count))
             conn.commit()
             return True, max(0, limit - used - count)
+
+    def save_playlist(self, title: str, url: str, added_by: int):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO saved_playlists(title, url, added_by, created_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(url) DO UPDATE SET title=excluded.title, added_by=excluded.added_by",
+                (title, url, int(added_by), datetime_now_iso()),
+            )
+            conn.commit()
+
+    def search_playlists(self, query: str, limit: int = 30):
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT title, url, created_at FROM saved_playlists "
+                "WHERE title LIKE ? ORDER BY title COLLATE NOCASE LIMIT ?",
+                (f"%{query}%", int(limit)),
+            ).fetchall()
 
     def all_user_ids(self) -> list[int]:
         with sqlite3.connect(self.db_path) as conn:
@@ -1725,6 +1751,52 @@ async def record_video(event):
         unregister_active_task(user_id)
 
 
+
+
+# =========================================
+# Admin playlist library commands
+# =========================================
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/addplaylist(?:@\\w+)?\\s+(https?://\\S+)\\s*$"))
+async def admin_add_playlist(event):
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ This command is for admins only.")
+        return
+    url = event.pattern_match.group(1).strip()
+    status = await event.reply("🔎 Reading playlist title...")
+    try:
+        def _read_playlist():
+            opts = {"quiet": True, "no_warnings": True, "skip_download": True,
+                    "extract_flat": "in_playlist", "noplaylist": False}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=False)
+        info = await asyncio.to_thread(_read_playlist)
+        title = str(info.get("title") or info.get("playlist_title") or "Saved Playlist").strip()[:180]
+        db.save_playlist(title, url, event.sender_id)
+        await status.edit(
+            f"✅ **Playlist saved!**\\n📚 Name: `{title}`\\n🔗 {url}\\n\\n"
+            "Search it with `/p Nick`.",
+            parse_mode="md",
+        )
+    except Exception as exc:
+        logger.exception("Admin addplaylist failed")
+        await status.edit(f"❌ Could not add playlist: `{strip_ansi(str(exc))[:250]}`", parse_mode="md")
+
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/p(?:@\\w+)?\\s+(.+?)\\s*$"))
+async def admin_search_playlists(event):
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ This command is for admins only.")
+        return
+    query = event.pattern_match.group(1).strip()
+    rows = db.search_playlists(query)
+    if not rows:
+        await event.reply(f"🔎 No saved playlists found for `{query}`.", parse_mode="md")
+        return
+    lines = [f"📚 **Saved playlists matching `{query}`**\\n"]
+    for index, (title, url, created_at) in enumerate(rows, 1):
+        lines.append(f"{index}. **{title}**\\n{url}")
+    await event.reply("\\n\\n".join(lines)[:4000], parse_mode="md")
 
 
 # =========================================
