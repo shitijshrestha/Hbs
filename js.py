@@ -1263,15 +1263,58 @@ async def upload_to_user_and_dump(event, file_path, *, caption=None, preview_cap
             if progress_callback is not None and total_parts == 1:
                 upload_kwargs["progress_callback"] = progress_callback
 
-            await bot.send_file(event.chat_id, part_path, **upload_kwargs)
+            # Upload the actual video as a video message. If Telegram rejects the
+            # custom thumbnail/attributes, retry without those optional fields so
+            # a thumbnail problem cannot prevent delivery of the video itself.
+            user_kwargs = dict(upload_kwargs)
+            user_kwargs["force_document"] = False
+            try:
+                await bot.send_file(event.chat_id, part_path, **user_kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as first_upload_error:
+                logger.exception(
+                    "Video upload with custom thumbnail failed; retrying without optional thumbnail metadata"
+                )
+                fallback_kwargs = dict(user_kwargs)
+                fallback_kwargs.pop("thumb", None)
+                fallback_kwargs.pop("attributes", None)
+                fallback_kwargs.pop("supports_streaming", None)
+                fallback_kwargs.pop("progress_callback", None)
+                try:
+                    await bot.send_file(
+                        event.chat_id, part_path,
+                        force_document=False,
+                        caption=part_caption,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as fallback_error:
+                    logger.exception("Video upload retry also failed")
+                    raise RuntimeError(
+                        f"Telegram video upload failed: {fallback_error}"
+                    ) from first_upload_error
+
             if dump_target and not same_numeric_chat:
                 try:
-                    await bot.send_file(dump_target, part_path, **upload_kwargs)
+                    dump_kwargs = dict(user_kwargs)
+                    dump_kwargs.pop("progress_callback", None)
+                    await bot.send_file(dump_target, part_path, **dump_kwargs)
                     logger.info("Backup part %s/%s uploaded to dump channel: %s", index, total_parts, dump_target)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    logger.exception("User upload succeeded but dump-channel part %s/%s failed", index, total_parts)
+                    logger.exception("Dump-channel video upload with thumbnail failed; retrying plain video")
+                    try:
+                        await bot.send_file(
+                            dump_target, part_path,
+                            force_document=False,
+                            caption=part_caption,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("User upload succeeded but dump-channel video upload failed")
 
         if total_parts > 1:
             logger.info("Uploaded %s split parts for %s", total_parts, file_path)
