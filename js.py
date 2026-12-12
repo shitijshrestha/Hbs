@@ -594,6 +594,15 @@ class Database:
                 (int(playlist_id),),
             ).fetchone()
 
+    def list_saved_playlists(self, limit: int = 50):
+        """Return saved playlists, newest first, for broad/fallback searches."""
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT id, title, url, created_at FROM saved_playlists "
+                "ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+
     def all_user_ids(self) -> list[int]:
         with sqlite3.connect(self.db_path) as conn:
             return [int(row[0]) for row in conn.execute("SELECT user_id FROM users").fetchall()]
@@ -1806,13 +1815,30 @@ async def admin_search_playlists(event):
         return
     query = event.pattern_match.group(1).strip()
     rows = db.search_playlists(query)
+    exact_match_found = bool(rows)
+    # A search term such as "Nick" may refer to a channel nickname, while the
+    # saved source itself has only a generic M3U/worker hostname as its title.
+    # In that case, show the saved sources instead of hiding the available ID.
     if not rows:
-        await event.reply(f"🔎 No saved playlists found for `{query}`.", parse_mode="md")
+        rows = db.list_saved_playlists(limit=50)
+    if not rows:
+        await event.reply(
+            f"🔎 No saved playlists found for `{query}`.\n"
+            "Use `/addplaylist URL` to save a source first.",
+            parse_mode="md",
+        )
         return
-    lines = ["🔎 **Playlist Search Results**\n"]
+    heading = "🔎 **Playlist Search Results**" if exact_match_found else (
+        f"🔎 **No exact title match for {query}; showing all saved sources**"
+    )
+    lines = [heading + "\n"]
     for index, (playlist_id, title, url, created_at) in enumerate(rows, 1):
-        lines.append(f"{index}. **{title} id**\n   `{playlist_id}`")
-    await event.reply("\n\n".join(lines)[:4000], parse_mode="md")
+        lines.append(
+            f"{index}. **{title}**\n"
+            f"   🆔 ID: `{playlist_id}`\n"
+            f"   🔗 {url}"
+        )
+    await event.reply("\n\n".join(lines)[:4000], parse_mode="md", link_preview=False)
 
 
 # =========================================
