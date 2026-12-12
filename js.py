@@ -9,6 +9,7 @@ import asyncio
 import base64
 import ipaddress
 import tempfile
+import urllib.request
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, urljoin
@@ -507,6 +508,19 @@ class Database:
                     created_at TEXT NOT NULL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS playlist_channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    playlist_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    stream_url TEXT NOT NULL,
+                    headers TEXT DEFAULT '',
+                    group_title TEXT DEFAULT '',
+                    FOREIGN KEY(playlist_id) REFERENCES saved_playlists(id),
+                    UNIQUE(playlist_id, name, stream_url)
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_playlist_channels_name ON playlist_channels(name)")
             conn.commit()
         logger.info("Database initialized successfully.")
 
@@ -602,6 +616,39 @@ class Database:
                 "ORDER BY id DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
+
+    def replace_playlist_channels(self, playlist_id: int, channels: list[tuple]):
+        """Replace the imported channel index for one saved M3U playlist."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM playlist_channels WHERE playlist_id=?", (int(playlist_id),))
+            conn.executemany(
+                "INSERT OR IGNORE INTO playlist_channels(playlist_id,name,stream_url,headers,group_title) VALUES(?,?,?,?,?)",
+                [(int(playlist_id), name, url, headers, group) for name, url, headers, group in channels],
+            )
+            conn.commit()
+            return conn.execute("SELECT COUNT(*) FROM playlist_channels WHERE playlist_id=?", (int(playlist_id),)).fetchone()[0]
+
+    def search_channels(self, query: str, limit: int = 100):
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT c.id,c.name,c.stream_url,c.group_title,p.title "
+                "FROM playlist_channels c JOIN saved_playlists p ON p.id=c.playlist_id "
+                "WHERE c.name LIKE ? OR c.group_title LIKE ? "
+                "ORDER BY c.name COLLATE NOCASE LIMIT ?",
+                (f"%{query}%", f"%{query}%", int(limit)),
+            ).fetchall()
+
+    def get_channel_by_id(self, channel_id: int):
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT c.id,c.name,c.stream_url,c.headers,c.group_title,p.title "
+                "FROM playlist_channels c JOIN saved_playlists p ON p.id=c.playlist_id WHERE c.id=?",
+                (int(channel_id),),
+            ).fetchone()
+
+    def count_channels(self) -> int:
+        with sqlite3.connect(self.db_path) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM playlist_channels").fetchone()[0])
 
     def all_user_ids(self) -> list[int]:
         with sqlite3.connect(self.db_path) as conn:
@@ -1468,7 +1515,7 @@ async def cmd_help(event):
         "`/stop` — Stop your active download, upload, or batch queue.\n"
         "`/batch PLAYLIST_URL` — Download an authorized playlist one video at a time.\n"
         "`/record URL 00:00:10 Title` — Save a segment from a video URL.\n"
-        "`/rec PLAYLIST_ID DURATION TITLE` — Record a clip from a saved playlist (admin only).\n\n"
+        "`/rec CHANNEL_ID DURATION TITLE` — Record a clip from an imported M3U channel or saved playlist (admin only).\n\n"
         "**HOW TO DOWNLOAD**\n"
         "1. Send a supported HTTP/HTTPS video link.\n"
         "2. Choose a resolution, Best Quality, or Audio Only.\n"
@@ -1478,6 +1525,9 @@ async def cmd_help(event):
         "• Thumbnail is attached when the website provides one; otherwise the bot tries to create one from the video.\n"
         "• The video is sent to your chat and, when configured, the dump channel.\n\n"
         "**ADMIN COMMANDS**\n"
+        "`/addplaylist URL` — Import an M3U/M3U8 channel list or save a supported video playlist.\n"
+        "`/p SEARCH` — Search imported channels (example: `/p Nick`).\n"
+        "`/rec CHANNEL_ID 00:00:10 Title` — Record a channel for the requested duration.\n"
         "`/stats` — View bot statistics.\n"
         "`/addpaid USER_ID DAYS` — Grant paid access.\n"
         "`/broadcast MESSAGE` — Send a message to bot users (or reply to a message with `/broadcast`).\n"
@@ -1774,6 +1824,69 @@ async def record_video(event):
 
 
 # =========================================
+# M3U playlist parsing helpers
+# =========================================
+
+def parse_m3u_channels(content: str, base_url: str) -> list[tuple]:
+    """Parse M3U/M3U8 EXTINF entries into (name, URL, headers, group) records."""
+    channels = []
+    pending_name = None
+    pending_group = ""
+    pending_headers = {}
+    for raw in content.replace("\r", "").split("\n"):
+        line = raw.strip().lstrip("\ufeff")
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            meta = line[len("#EXTINF:"):]
+            # A malformed user-agent attribute can contain commas; in that case
+            # the actual channel label is the final comma-delimited field.
+            parts = meta.rsplit(",", 1) if ("Mozilla/" in meta or "Chrome/" in meta) else meta.split(",", 1)
+            pending_name = (parts[-1].strip().strip('"') if len(parts) > 1 else "Unnamed channel") or "Unnamed channel"
+            group_match = re.search(r'group-title="([^"]*)"', meta, re.I)
+            pending_group = group_match.group(1).strip() if group_match else ""
+            pending_headers = {}
+            continue
+        if line.startswith("#EXTVLCOPT:"):
+            option = line.split(":", 1)[1]
+            if "=" in option:
+                key, value = option.split("=", 1)
+                key = key.strip().lower()
+                value = value.strip()
+                if key in ("http-user-agent", "http-referrer", "http-referer"):
+                    pending_headers["User-Agent" if key == "http-user-agent" else "Referer"] = value
+            continue
+        if line.startswith("#EXTHTTP:"):
+            try:
+                import json
+                extra = json.loads(line.split(":", 1)[1])
+                if isinstance(extra, dict):
+                    pending_headers.update({str(k): str(v) for k, v in extra.items()})
+            except Exception:
+                pass
+            continue
+        if line.startswith("#"):
+            continue
+        if pending_name is not None:
+            stream_url = urljoin(base_url, line)
+            headers = "\r\n".join(f"{k}: {v}" for k, v in pending_headers.items())
+            channels.append((pending_name[:250], stream_url, headers, pending_group[:120]))
+            pending_name = None
+            pending_group = ""
+            pending_headers = {}
+    return channels
+
+
+def fetch_m3u_text(url: str) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; PlaylistReader/1.0)"})
+    with urllib.request.urlopen(request, timeout=35) as response:
+        raw = response.read(30 * 1024 * 1024 + 1)
+    if len(raw) > 30 * 1024 * 1024:
+        raise RuntimeError("M3U playlist is larger than the 30 MB import limit.")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+# =========================================
 # Admin playlist library commands
 # =========================================
 
@@ -1786,8 +1899,34 @@ async def admin_add_playlist(event):
     if not is_valid_url(url):
         await event.reply("❌ Please provide a valid public playlist URL.")
         return
-    status = await event.reply("🔎 Reading playlist title...")
+    status = await event.reply("🔎 Reading playlist and importing channels...")
     try:
+        # M3U/M3U8 URLs are indexed as individual channels, not passed to yt-dlp
+        # as a generic video playlist.
+        is_m3u = urlparse(url).path.lower().endswith((".m3u", ".m3u8")) or "m3u" in url.lower()
+        m3u_text = None
+        try:
+            m3u_text = await asyncio.to_thread(fetch_m3u_text, url)
+        except Exception:
+            if is_m3u:
+                raise
+            logger.info("Direct M3U read failed; trying yt-dlp playlist extraction for %s", url)
+        if m3u_text is not None and ("#EXTM3U" in m3u_text[:4096].upper() or is_m3u):
+            channels = parse_m3u_channels(m3u_text, url)
+            if not channels:
+                raise RuntimeError("No #EXTINF channel entries were found in this M3U file.")
+            title = urlparse(url).hostname or "M3U Playlist"
+            playlist_id = db.save_playlist(title, url, event.sender_id)
+            count = db.replace_playlist_channels(playlist_id, channels)
+            total_channels = db.count_channels()
+            await status.edit(
+                f"✅ **Playlist Added!**\n📚 Name: `{title}`\n🆔 Playlist ID: `{playlist_id}`\n"
+                f"📺 Channels in URL: `{len(channels)}`\n📡 Total Channels: `{total_channels}`\n🔗 {url}\n\n"
+                "Search channels with `/p Nick`, then record with `/rec CHANNEL_ID 00:00:10 Title`.",
+                parse_mode="md", link_preview=False,
+            )
+            return
+
         def _read_playlist():
             opts = {"quiet": True, "no_warnings": True, "skip_download": True,
                     "extract_flat": "in_playlist", "noplaylist": False}
@@ -1801,7 +1940,7 @@ async def admin_add_playlist(event):
         await status.edit(
             f"✅ **Playlist saved successfully!**\n📚 Name: `{title}`\n🆔 Playlist ID: `{playlist_id}`\n🔗 {url}\n\n"
             "Search it with `/p Nick`, then record it with `/rec PLAYLIST_ID 00:00:10 Title`.",
-            parse_mode="md",
+            parse_mode="md", link_preview=False,
         )
     except Exception as exc:
         logger.exception("Admin addplaylist failed")
@@ -1814,31 +1953,36 @@ async def admin_search_playlists(event):
         await event.reply("⛔ This command is for admins only.")
         return
     query = event.pattern_match.group(1).strip()
+    channels = db.search_channels(query, limit=150)
+    if channels:
+        lines = [f"🔎 **Channels matching `{query}`**\n"]
+        for channel_id, name, stream_url, group_title, playlist_title in channels:
+            suffix = f" [{group_title}]" if group_title else ""
+            lines.append(f"🆔 `{channel_id}` — {name}{suffix}")
+        lines.append("\n💡 Use `/rec CHANNEL_ID 00:00:10 Title` to record.")
+        # Split into Telegram-safe messages without cutting a channel line.
+        page, pages = [], []
+        for line in lines:
+            if sum(len(x) + 1 for x in page) + len(line) > 3500 and page:
+                pages.append("\n".join(page)); page = []
+            page.append(line)
+        if page:
+            pages.append("\n".join(page))
+        for i, page_text in enumerate(pages, 1):
+            prefix = f"📄 Page {i}/{len(pages)}\n" if len(pages) > 1 else ""
+            await event.reply(prefix + page_text, parse_mode="md", link_preview=False)
+        return
+
     rows = db.search_playlists(query)
-    exact_match_found = bool(rows)
-    # A search term such as "Nick" may refer to a channel nickname, while the
-    # saved source itself has only a generic M3U/worker hostname as its title.
-    # In that case, show the saved sources instead of hiding the available ID.
     if not rows:
         rows = db.list_saved_playlists(limit=50)
     if not rows:
-        await event.reply(
-            f"🔎 No saved playlists found for `{query}`.\n"
-            "Use `/addplaylist URL` to save a source first.",
-            parse_mode="md",
-        )
+        await event.reply(f"🔎 No channels or saved playlists found for `{query}`. Use `/addplaylist URL` first.", parse_mode="md")
         return
-    heading = "🔎 **Playlist Search Results**" if exact_match_found else (
-        f"🔎 **No exact title match for {query}; showing all saved sources**"
-    )
-    lines = [heading + "\n"]
-    for index, (playlist_id, title, url, created_at) in enumerate(rows, 1):
-        lines.append(
-            f"{index}. **{title}**\n"
-            f"   🆔 ID: `{playlist_id}`\n"
-            f"   🔗 {url}"
-        )
-    await event.reply("\n\n".join(lines)[:4000], parse_mode="md", link_preview=False)
+    lines = [f"📚 **Saved playlists matching `{query}`**\n"]
+    for playlist_id, title, url, created_at in rows:
+        lines.append(f"🆔 `{playlist_id}` — **{title}**\n{url}")
+    await event.reply("\n\n".join(lines)[:3900], parse_mode="md", link_preview=False)
 
 
 # =========================================
@@ -1883,11 +2027,20 @@ async def admin_record_playlist_video(event):
         await event.reply(f"❌ {exc} Example: `/rec 5432 00:00:10 Nickhd`", parse_mode="md")
         return
 
-    playlist = db.get_playlist_by_id(playlist_id)
-    if not playlist:
-        await event.reply(f"❌ Playlist ID `{playlist_id}` was not found. Use `/p Nick` to search saved playlists.", parse_mode="md")
+    channel = db.get_channel_by_id(playlist_id)
+    playlist = db.get_playlist_by_id(playlist_id) if not channel else None
+    if channel:
+        _, channel_title, channel_url, channel_headers, channel_group, playlist_title = channel
+        playlist_url = channel_url
+        is_channel_recording = True
+    elif playlist:
+        _, playlist_title, playlist_url, _ = playlist
+        channel_title = title
+        channel_headers = ""
+        is_channel_recording = False
+    else:
+        await event.reply(f"❌ Channel/Playlist ID `{playlist_id}` was not found. Use `/p Nick` to search channels.", parse_mode="md")
         return
-    _, playlist_title, playlist_url, _ = playlist
 
     if not shutil.which("ffmpeg"):
         await event.reply("❌ FFmpeg is required for /rec. Install FFmpeg and restart the bot.")
@@ -1899,7 +2052,7 @@ async def admin_record_playlist_video(event):
         return
 
     status = await event.reply(
-        f"🔎 **Opening saved playlist...**\n📚 Playlist: `{playlist_title}`\n🆔 Playlist ID: `{playlist_id}`\n"
+        f"🔎 **Opening {'channel' if is_channel_recording else 'saved playlist'}...**\n📚 Source: `{playlist_title}`\n🆔 ID: `{playlist_id}`\n"
         f"⏱ Requested recording: `{duration_text}`",
         parse_mode="md",
     )
@@ -1908,70 +2061,95 @@ async def admin_record_playlist_video(event):
     thumb_path = target_path = None
     db_id = None
     try:
-        def _extract_playlist():
-            opts = {"quiet": True, "no_warnings": True, "skip_download": True,
-                    "extract_flat": "in_playlist", "noplaylist": False}
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                return ydl.extract_info(playlist_url, download=False)
+        if is_channel_recording:
+            # Live M3U streams are captured directly with FFmpeg for the exact
+            # requested wall-clock duration; yt-dlp download_ranges is VOD-only.
+            safe_stem = re.sub(r"[^A-Za-z0-9._-]+", ".", title).strip("._")[:100] or f"channel_{playlist_id}"
+            target_path = os.path.join(downloader.output_dir, f"{safe_stem}.{int(time.time())}.mp4")
+            ffmpeg_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+            if channel_headers:
+                ffmpeg_cmd += ["-headers", channel_headers + "\r\n"]
+            ffmpeg_cmd += ["-i", playlist_url, "-t", str(seconds), "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", target_path]
+            await status.edit(f"🔴 **Recording live channel...**\n📺 `{channel_title}`\n⏱ `{duration_text}`", parse_mode="md")
+            proc = await asyncio.create_subprocess_exec(*ffmpeg_cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            try:
+                _, ffmpeg_err = await asyncio.wait_for(proc.communicate(), timeout=seconds + 90)
+            except asyncio.TimeoutError:
+                proc.kill(); await proc.communicate()
+                raise RuntimeError("FFmpeg recording timed out.")
+            if proc.returncode != 0 or not os.path.isfile(target_path) or os.path.getsize(target_path) < 1024:
+                detail = (ffmpeg_err or b"").decode("utf-8", "replace")[-500:]
+                raise RuntimeError("Could not record this channel stream. " + detail)
+            info = VideoInfo(title=channel_title, duration=seconds, url=playlist_url, webpage_url=playlist_url, video_id=f"channel_{playlist_id}")
+            video_url = playlist_url
+            db_id = db.log_download(user_id, getattr(event.sender, "username", None) or str(user_id), video_url, title, f"channel-record-{seconds}s")
+            thumb_path = await make_video_thumbnail(target_path, downloader.output_dir, f"channel_rec_{playlist_id}_{user_id}")
+            result = DownloadResult(success=True, file_path=target_path, file_size=os.path.getsize(target_path), title=title)
+        else:
+            def _extract_playlist():
+                opts = {"quiet": True, "no_warnings": True, "skip_download": True,
+                        "extract_flat": "in_playlist", "noplaylist": False}
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    return ydl.extract_info(playlist_url, download=False)
 
-        playlist_info = await asyncio.to_thread(_extract_playlist)
-        entries = [entry for entry in (playlist_info or {}).get("entries", []) if entry]
-        if not entries:
-            raise RuntimeError("No playable videos were found in this saved playlist.")
+            playlist_info = await asyncio.to_thread(_extract_playlist)
+            entries = [entry for entry in (playlist_info or {}).get("entries", []) if entry]
+            if not entries:
+                raise RuntimeError("No playable videos were found in this saved playlist.")
 
-        # Walk playlist entries in order and choose the first video yt-dlp can access.
-        # Unavailable/private/deleted entries are skipped rather than stopping the command.
-        video_url = None
-        info = None
-        skipped_errors = []
-        for entry in entries:
-            candidate_url = (
-                entry.get("webpage_url")
-                or entry.get("original_url")
-                or entry.get("url")
+            # Walk playlist entries in order and choose the first video yt-dlp can access.
+            # Unavailable/private/deleted entries are skipped rather than stopping the command.
+            video_url = None
+            info = None
+            skipped_errors = []
+            for entry in entries:
+                candidate_url = (
+                    entry.get("webpage_url")
+                    or entry.get("original_url")
+                    or entry.get("url")
+                )
+                if candidate_url and not str(candidate_url).startswith(("http://", "https://")):
+                    video_id = entry.get("id") or candidate_url
+                    extractor = str(entry.get("ie_key") or entry.get("extractor_key") or "").lower()
+                    if "youtube" in extractor or "youtube" in playlist_url.lower():
+                        candidate_url = f"https://www.youtube.com/watch?v={video_id}"
+                if not candidate_url:
+                    skipped_errors.append("Playlist entry did not contain a video URL.")
+                    continue
+
+                candidate_info, candidate_error = await downloader.get_info(candidate_url)
+                if candidate_info:
+                    video_url = candidate_url
+                    info = candidate_info
+                    break
+                skipped_errors.append(str(candidate_error or "Video metadata unavailable"))
+
+            if not video_url or not info:
+                detail = skipped_errors[-1] if skipped_errors else "No accessible video was found."
+                raise RuntimeError(f"No available video could be opened in this playlist. {detail}")
+
+            await status.edit(
+                f"🎬 **First available playlist video found.**\n📌 `{title}`\n"
+                f"⏱ Requested duration: `{duration_text}`",
+                parse_mode="md",
             )
-            if candidate_url and not str(candidate_url).startswith(("http://", "https://")):
-                video_id = entry.get("id") or candidate_url
-                extractor = str(entry.get("ie_key") or entry.get("extractor_key") or "").lower()
-                if "youtube" in extractor or "youtube" in playlist_url.lower():
-                    candidate_url = f"https://www.youtube.com/watch?v={video_id}"
-            if not candidate_url:
-                skipped_errors.append("Playlist entry did not contain a video URL.")
-                continue
 
-            candidate_info, candidate_error = await downloader.get_info(candidate_url)
-            if candidate_info:
-                video_url = candidate_url
-                info = candidate_info
-                break
-            skipped_errors.append(str(candidate_error or "Video metadata unavailable"))
-
-        if not video_url or not info:
-            detail = skipped_errors[-1] if skipped_errors else "No accessible video was found."
-            raise RuntimeError(f"No available video could be opened in this playlist. {detail}")
-
-        await status.edit(
-            f"🎬 **First available playlist video found.**\n📌 `{title}`\n"
-            f"⏱ Requested duration: `{duration_text}`",
-            parse_mode="md",
-        )
-
-        thumb_path = await download_thumbnail(info.thumbnail, downloader.output_dir, f"playlist_rec_{playlist_id}_{info.video_id or user_id}")
-        settings = db.get_user_settings(user_id)
-        db_id = db.log_download(
-            user_id, getattr(event.sender, "username", None) or str(user_id),
-            video_url, title, f"playlist-record-{seconds}s",
-        )
-        await status.edit(
-            f"⬇️ **Recording playlist video...**\n📚 `{playlist_title}`\n🎬 `{title}`\n"
-            f"⏱ Duration: `{duration_text}`",
-            parse_mode="md",
-        )
-        result = await downloader.download(
-            video_url, quality="best",
-            preferred_lang=settings.get("audio_language", "auto"),
-            record_duration=seconds,
-        )
+            thumb_path = await download_thumbnail(info.thumbnail, downloader.output_dir, f"playlist_rec_{playlist_id}_{info.video_id or user_id}")
+            settings = db.get_user_settings(user_id)
+            db_id = db.log_download(
+                user_id, getattr(event.sender, "username", None) or str(user_id),
+                video_url, title, f"playlist-record-{seconds}s",
+            )
+            await status.edit(
+                f"⬇️ **Recording playlist video...**\n📚 `{playlist_title}`\n🎬 `{title}`\n"
+                f"⏱ Duration: `{duration_text}`",
+                parse_mode="md",
+            )
+            result = await downloader.download(
+                video_url, quality="best",
+                preferred_lang=settings.get("audio_language", "auto"),
+                record_duration=seconds,
+            )
         if not result.success or not result.file_path or not os.path.isfile(result.file_path):
             raise RuntimeError(result.error or "No recorded video file was created.")
 
@@ -2009,8 +2187,8 @@ async def admin_record_playlist_video(event):
         )
         db.update_download(db_id, "completed", result.file_size)
         await status.edit(
-            f"✅ **Recording uploaded successfully!**\n📚 Playlist: `{playlist_title}`\n🆔 Playlist ID: `{playlist_id}`\n"
-            f"🎬 Title: `{title}`\n⏱ Requested: `{duration_text}` | Recorded: `{format_duration(actual_duration)}`\n📦 Size: {format_size(result.file_size)}",
+            f"✅ **Recording uploaded successfully!**\n📚 Source: `{playlist_title}`\n🆔 {'Channel' if is_channel_recording else 'Playlist'} ID: `{playlist_id}`\n"
+            f"📺 Channel: `{channel_title}`\n🎬 Title: `{title}`\n⏱ Requested: `{duration_text}` | Recorded: `{format_duration(actual_duration)}`\n📦 Size: {format_size(result.file_size)}",
             parse_mode="md",
         )
         if dl_config.get("cleanup_after_upload", True):
