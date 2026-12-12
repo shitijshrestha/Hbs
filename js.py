@@ -567,22 +567,32 @@ class Database:
             conn.commit()
             return True, max(0, limit - used - count)
 
-    def save_playlist(self, title: str, url: str, added_by: int):
+    def save_playlist(self, title: str, url: str, added_by: int) -> int:
+        """Save a playlist and return its stable numeric database ID."""
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 "INSERT INTO saved_playlists(title, url, added_by, created_at) VALUES(?,?,?,?) "
                 "ON CONFLICT(url) DO UPDATE SET title=excluded.title, added_by=excluded.added_by",
                 (title, url, int(added_by), datetime_now_iso()),
             )
+            row = conn.execute("SELECT id FROM saved_playlists WHERE url=?", (url,)).fetchone()
             conn.commit()
+            return int(row[0])
 
     def search_playlists(self, query: str, limit: int = 30):
         with sqlite3.connect(self.db_path) as conn:
             return conn.execute(
-                "SELECT title, url, created_at FROM saved_playlists "
+                "SELECT id, title, url, created_at FROM saved_playlists "
                 "WHERE title LIKE ? ORDER BY title COLLATE NOCASE LIMIT ?",
                 (f"%{query}%", int(limit)),
             ).fetchall()
+
+    def get_playlist_by_id(self, playlist_id: int):
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT id, title, url, created_at FROM saved_playlists WHERE id=?",
+                (int(playlist_id),),
+            ).fetchone()
 
     def all_user_ids(self) -> list[int]:
         with sqlite3.connect(self.db_path) as conn:
@@ -1448,7 +1458,8 @@ async def cmd_help(event):
         "`/setting` — Change file format and audio-language settings.\n"
         "`/stop` — Stop your active download, upload, or batch queue.\n"
         "`/batch PLAYLIST_URL` — Download an authorized playlist one video at a time.\n"
-        "`/record URL 00:00:10 Title` — Save the first 10 seconds of an accessible video.\n\n"
+        "`/record URL 00:00:10 Title` — Save a segment from a video URL.\n"
+        "`/rec PLAYLIST_ID DURATION TITLE` — Record a clip from a saved playlist (admin only).\n\n"
         "**HOW TO DOWNLOAD**\n"
         "1. Send a supported HTTP/HTTPS video link.\n"
         "2. Choose a resolution, Best Quality, or Audio Only.\n"
@@ -1757,12 +1768,15 @@ async def record_video(event):
 # Admin playlist library commands
 # =========================================
 
-@bot.on(events.NewMessage(pattern=r"(?is)^/addplaylist(?:@\\w+)?\\s+(https?://\\S+)\\s*$"))
+@bot.on(events.NewMessage(pattern=r"(?is)^/addplaylist(?:@\w+)?\s+(https?://\S+)\s*$"))
 async def admin_add_playlist(event):
     if not is_admin(event.sender_id):
         await event.reply("⛔ This command is for admins only.")
         return
     url = event.pattern_match.group(1).strip()
+    if not is_valid_url(url):
+        await event.reply("❌ Please provide a valid public playlist URL.")
+        return
     status = await event.reply("🔎 Reading playlist title...")
     try:
         def _read_playlist():
@@ -1771,11 +1785,13 @@ async def admin_add_playlist(event):
             with yt_dlp.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(url, download=False)
         info = await asyncio.to_thread(_read_playlist)
+        if not info:
+            raise RuntimeError("The playlist extractor returned no information.")
         title = str(info.get("title") or info.get("playlist_title") or "Saved Playlist").strip()[:180]
-        db.save_playlist(title, url, event.sender_id)
+        playlist_id = db.save_playlist(title, url, event.sender_id)
         await status.edit(
-            f"✅ **Playlist saved!**\\n📚 Name: `{title}`\\n🔗 {url}\\n\\n"
-            "Search it with `/p Nick`.",
+            f"✅ **Playlist saved successfully!**\n📚 Name: `{title}`\n🆔 Playlist ID: `{playlist_id}`\n🔗 {url}\n\n"
+            "Search it with `/p Nick`, then record it with `/rec PLAYLIST_ID 00:00:10 Title`.",
             parse_mode="md",
         )
     except Exception as exc:
@@ -1783,7 +1799,7 @@ async def admin_add_playlist(event):
         await status.edit(f"❌ Could not add playlist: `{strip_ansi(str(exc))[:250]}`", parse_mode="md")
 
 
-@bot.on(events.NewMessage(pattern=r"(?is)^/p(?:@\\w+)?\\s+(.+?)\\s*$"))
+@bot.on(events.NewMessage(pattern=r"(?is)^/p(?:@\w+)?\s+(.+?)\s*$"))
 async def admin_search_playlists(event):
     if not is_admin(event.sender_id):
         await event.reply("⛔ This command is for admins only.")
@@ -1793,10 +1809,199 @@ async def admin_search_playlists(event):
     if not rows:
         await event.reply(f"🔎 No saved playlists found for `{query}`.", parse_mode="md")
         return
-    lines = [f"📚 **Saved playlists matching `{query}`**\\n"]
-    for index, (title, url, created_at) in enumerate(rows, 1):
-        lines.append(f"{index}. **{title}**\\n{url}")
-    await event.reply("\\n\\n".join(lines)[:4000], parse_mode="md")
+    lines = ["🔎 **Playlist Search Results**\n"]
+    for index, (playlist_id, title, url, created_at) in enumerate(rows, 1):
+        lines.append(f"{index}. **{title} id**\n   `{playlist_id}`")
+    await event.reply("\n\n".join(lines)[:4000], parse_mode="md")
+
+
+# =========================================
+# Admin playlist recording command
+# =========================================
+
+def parse_record_duration(value: str) -> int:
+    parts = [int(part) for part in value.split(":")]
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        if minutes > 59 or seconds > 59:
+            raise ValueError("Invalid HH:MM:SS duration.")
+        total = hours * 3600 + minutes * 60 + seconds
+    elif len(parts) == 2:
+        minutes, seconds = parts
+        if seconds > 59:
+            raise ValueError("Invalid MM:SS duration.")
+        total = minutes * 60 + seconds
+    elif len(parts) == 1:
+        total = parts[0]
+    else:
+        raise ValueError("Invalid duration.")
+    if total < 1 or total > 3600:
+        raise ValueError("Duration must be between 1 and 3600 seconds.")
+    return total
+
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/rec(?:@\w+)?\s+(\d+)\s+(\d{1,2}:\d{2}:\d{2}|\d{1,3}:\d{2}|\d+)\s+(.+?)\s*$"))
+async def admin_record_playlist_video(event):
+    """Record up to the requested duration from the first accessible video in a saved playlist."""
+    if not is_admin(event.sender_id):
+        await event.reply("⛔ /rec is available to admins only.")
+        return
+
+    playlist_id_text = event.pattern_match.group(1).strip()
+    duration_text = event.pattern_match.group(2).strip()
+    title = re.sub(r"\s+", " ", event.pattern_match.group(3).strip())[:180]
+    try:
+        playlist_id = int(playlist_id_text)
+        seconds = parse_record_duration(duration_text)
+    except ValueError as exc:
+        await event.reply(f"❌ {exc} Example: `/rec 5432 00:00:10 Nickhd`", parse_mode="md")
+        return
+
+    playlist = db.get_playlist_by_id(playlist_id)
+    if not playlist:
+        await event.reply(f"❌ Playlist ID `{playlist_id}` was not found. Use `/p Nick` to search saved playlists.", parse_mode="md")
+        return
+    _, playlist_title, playlist_url, _ = playlist
+
+    if not shutil.which("ffmpeg"):
+        await event.reply("❌ FFmpeg is required for /rec. Install FFmpeg and restart the bot.")
+        return
+
+    user_id = event.sender_id
+    if active_downloads.get(user_id, 0) >= MAX_CONCURRENT:
+        await event.reply("⏳ Your active-session limit is reached. Please wait.")
+        return
+
+    status = await event.reply(
+        f"🔎 **Opening saved playlist...**\n📚 Playlist: `{playlist_title}`\n🆔 Playlist ID: `{playlist_id}`\n"
+        f"⏱ Requested recording: `{duration_text}`",
+        parse_mode="md",
+    )
+    register_active_task(user_id)
+    active_downloads[user_id] = active_downloads.get(user_id, 0) + 1
+    thumb_path = target_path = None
+    db_id = None
+    try:
+        def _extract_playlist():
+            opts = {"quiet": True, "no_warnings": True, "skip_download": True,
+                    "extract_flat": "in_playlist", "noplaylist": False}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(playlist_url, download=False)
+
+        playlist_info = await asyncio.to_thread(_extract_playlist)
+        entries = [entry for entry in (playlist_info or {}).get("entries", []) if entry]
+        if not entries:
+            raise RuntimeError("No playable videos were found in this saved playlist.")
+
+        # Walk playlist entries in order and choose the first video yt-dlp can access.
+        # Unavailable/private/deleted entries are skipped rather than stopping the command.
+        video_url = None
+        info = None
+        skipped_errors = []
+        for entry in entries:
+            candidate_url = (
+                entry.get("webpage_url")
+                or entry.get("original_url")
+                or entry.get("url")
+            )
+            if candidate_url and not str(candidate_url).startswith(("http://", "https://")):
+                video_id = entry.get("id") or candidate_url
+                extractor = str(entry.get("ie_key") or entry.get("extractor_key") or "").lower()
+                if "youtube" in extractor or "youtube" in playlist_url.lower():
+                    candidate_url = f"https://www.youtube.com/watch?v={video_id}"
+            if not candidate_url:
+                skipped_errors.append("Playlist entry did not contain a video URL.")
+                continue
+
+            candidate_info, candidate_error = await downloader.get_info(candidate_url)
+            if candidate_info:
+                video_url = candidate_url
+                info = candidate_info
+                break
+            skipped_errors.append(str(candidate_error or "Video metadata unavailable"))
+
+        if not video_url or not info:
+            detail = skipped_errors[-1] if skipped_errors else "No accessible video was found."
+            raise RuntimeError(f"No available video could be opened in this playlist. {detail}")
+
+        await status.edit(
+            f"🎬 **First available playlist video found.**\n📌 `{title}`\n"
+            f"⏱ Requested duration: `{duration_text}`",
+            parse_mode="md",
+        )
+
+        thumb_path = await download_thumbnail(info.thumbnail, downloader.output_dir, f"playlist_rec_{playlist_id}_{info.video_id or user_id}")
+        settings = db.get_user_settings(user_id)
+        db_id = db.log_download(
+            user_id, getattr(event.sender, "username", None) or str(user_id),
+            video_url, title, f"playlist-record-{seconds}s",
+        )
+        await status.edit(
+            f"⬇️ **Recording playlist video...**\n📚 `{playlist_title}`\n🎬 `{title}`\n"
+            f"⏱ Duration: `{duration_text}`",
+            parse_mode="md",
+        )
+        result = await downloader.download(
+            video_url, quality="best",
+            preferred_lang=settings.get("audio_language", "auto"),
+            record_duration=seconds,
+        )
+        if not result.success or not result.file_path or not os.path.isfile(result.file_path):
+            raise RuntimeError(result.error or "No recorded video file was created.")
+
+        if not thumb_path:
+            thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"playlist_rec_{user_id}_{int(time.time())}")
+        max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
+        if result.file_size > max_size:
+            cleanup_file(result.file_path)
+            db.update_download(db_id, "too_large")
+            raise RuntimeError(f"Recorded file is too large ({format_size(result.file_size)}).")
+
+        ext = os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
+        safe_name = generate_stylish_filename(title, "best", ext, url=video_url)
+        target_path = os.path.join(downloader.output_dir, safe_name)
+        if os.path.exists(target_path):
+            stem, suffix = os.path.splitext(safe_name)
+            target_path = os.path.join(downloader.output_dir, f"{stem}.{int(time.time())}{suffix}")
+        try:
+            shutil.move(result.file_path, target_path)
+        except Exception:
+            target_path = result.file_path
+
+        actual_duration = min(seconds, int(info.duration or seconds)) if info.duration else seconds
+        attrs = [DocumentAttributeVideo(
+            duration=max(1, actual_duration),
+            w=max(1, int(info.width or 1920)),
+            h=max(1, int(info.height or 1080)),
+            supports_streaming=True,
+        )]
+        await status.edit("📤 **Uploading recorded video with thumbnail...**", parse_mode="md")
+        await upload_to_user_and_dump(
+            event, target_path, caption=safe_name,
+            preview_caption=f"🎬 {safe_name}",
+            supports_streaming=True, thumb=thumb_path, attributes=attrs,
+        )
+        db.update_download(db_id, "completed", result.file_size)
+        await status.edit(
+            f"✅ **Recording uploaded successfully!**\n📚 Playlist: `{playlist_title}`\n🆔 Playlist ID: `{playlist_id}`\n"
+            f"🎬 Title: `{title}`\n⏱ Requested: `{duration_text}` | Recorded: `{format_duration(actual_duration)}`\n📦 Size: {format_size(result.file_size)}",
+            parse_mode="md",
+        )
+        if dl_config.get("cleanup_after_upload", True):
+            cleanup_file(target_path)
+            target_path = None
+    except Exception as exc:
+        logger.exception("/rec playlist command failed")
+        if db_id:
+            db.update_download(db_id, "failed")
+        await status.edit(f"❌ Record failed: `{strip_ansi(str(exc))[:250]}`", parse_mode="md")
+    finally:
+        if target_path:
+            cleanup_file(target_path)
+        if thumb_path:
+            cleanup_file(thumb_path)
+        active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
+        unregister_active_task(user_id)
 
 
 # =========================================
