@@ -1438,6 +1438,11 @@ def has_unlimited_access(user_id: int) -> bool:
     return is_admin(user_id) or db.is_paid(user_id)
 
 
+def has_paid_command_access(user_id: int) -> bool:
+    """Commands reserved for admins and users with an active paid plan."""
+    return is_admin(user_id) or db.is_paid(user_id)
+
+
 async def is_member_of_required_channels(user_id: int) -> bool:
     for channel in REQUIRED_CHANNELS:
         try:
@@ -1473,6 +1478,38 @@ async def check_user(event, require_membership: bool = True) -> bool:
 # =========================================
 # Command Handling Logic
 # =========================================
+
+@bot.on(events.NewMessage(pattern=r"(?i)^/id(?:@\w+)?$"))
+async def cmd_id(event):
+    """Show the caller's Telegram ID, or the replied-to user's ID."""
+    target_message = await event.get_reply_message()
+    user = await target_message.get_sender() if target_message else await event.get_sender()
+    if not user:
+        await event.reply("Could not identify this Telegram user.")
+        return
+
+    user_id = int(user.id)
+    display_name = " ".join(x for x in [getattr(user, "first_name", None), getattr(user, "last_name", None)] if x) or "Not set"
+    username = f"@{user.username}" if getattr(user, "username", None) else "Not set"
+    account_type = "Bot" if getattr(user, "bot", False) else "User"
+    admin_status = "Yes" if is_admin(user_id) else "No"
+    paid_status = "Active" if db.is_paid(user_id) else "Inactive / Free"
+    banned_status = "Yes" if db.is_banned(user_id) else "No"
+    if not target_message:
+        db.add_user(user_id, getattr(user, "username", None) or display_name)
+
+    details = (
+        "🆔 TELEGRAM USER DETAILS\n\n"
+        f"Name: {display_name}\n"
+        f"Username: {username}\n"
+        f"User ID: {user_id}\n"
+        f"Account: {account_type}\n"
+        f"Admin: {admin_status}\n"
+        f"Paid Plan: {paid_status}\n"
+        f"Banned: {banned_status}"
+    )
+    await event.reply(details)
+
 
 @bot.on(events.NewMessage(pattern=r"(?i)^/start(?:@\w+)?$"))
 async def cmd_start(event):
@@ -1510,12 +1547,13 @@ async def cmd_help(event):
         "**USER COMMANDS**\n"
         "`/start` — Open the bot welcome page.\n"
         "`/help` — Show this complete command guide.\n"
+        "`/id` — Show your Telegram ID and account details (or reply to a user message).\n"
         "`/plan` — View subscription information.\n"
         "`/setting` — Change file format and audio-language settings.\n"
         "`/stop` — Stop your active download, upload, or batch queue.\n"
         "`/batch PLAYLIST_URL` — Download an authorized playlist one video at a time.\n"
         "`/record URL 00:00:10 Title` — Save a segment from a video URL.\n"
-        "`/rec CHANNEL_ID DURATION TITLE` — Record a clip from an imported M3U channel or saved playlist (admin only).\n\n"
+        "`/rec CHANNEL_ID DURATION TITLE` — Record a clip (admins and paid users).\n\n"
         "**HOW TO DOWNLOAD**\n"
         "1. Send a supported HTTP/HTTPS video link.\n"
         "2. Choose a resolution, Best Quality, or Audio Only.\n"
@@ -1526,8 +1564,8 @@ async def cmd_help(event):
         "• The video is sent to your chat and, when configured, the dump channel.\n\n"
         "**ADMIN COMMANDS**\n"
         "`/addplaylist URL` — Import an M3U/M3U8 channel list or save a supported video playlist.\n"
-        "`/p SEARCH` — Search imported channels (example: `/p Nick`).\n"
-        "`/rec CHANNEL_ID 00:00:10 Title` — Record a channel for the requested duration.\n"
+        "`/p SEARCH` — Search imported channels (admins and paid users).\n"
+        "`/rec CHANNEL_ID 00:00:10 Title` — Record a channel for the requested duration (admins and paid users).\n"
         "`/stats` — View bot statistics.\n"
         "`/addpaid USER_ID DAYS` — Grant paid access.\n"
         "`/broadcast MESSAGE` — Send a message to bot users (or reply to a message with `/broadcast`).\n"
@@ -1729,6 +1767,9 @@ async def cmd_stop(event):
 async def record_video(event):
     """Save the first requested duration of an accessible, authorized video and upload it as a Telegram video."""
     if not await check_user(event):
+        return
+    if not has_paid_command_access(event.sender_id):
+        await event.reply("🔒 /record is available to admins and active paid users only.")
         return
     url = event.pattern_match.group(1).strip()
     duration_text = event.pattern_match.group(2).strip()
@@ -1949,8 +1990,8 @@ async def admin_add_playlist(event):
 
 @bot.on(events.NewMessage(pattern=r"(?is)^/p(?:@\w+)?\s+(.+?)\s*$"))
 async def admin_search_playlists(event):
-    if not is_admin(event.sender_id):
-        await event.reply("⛔ This command is for admins only.")
+    if not has_paid_command_access(event.sender_id):
+        await event.reply("🔒 /p is available to admins and active paid users only.")
         return
     query = event.pattern_match.group(1).strip()
     channels = db.search_channels(query, limit=150)
@@ -2013,8 +2054,8 @@ def parse_record_duration(value: str) -> int:
 @bot.on(events.NewMessage(pattern=r"(?is)^/rec(?:@\w+)?\s+(\d+)\s+(\d{1,2}:\d{2}:\d{2}|\d{1,3}:\d{2}|\d+)\s+(.+?)\s*$"))
 async def admin_record_playlist_video(event):
     """Record up to the requested duration from the first accessible video in a saved playlist."""
-    if not is_admin(event.sender_id):
-        await event.reply("⛔ /rec is available to admins only.")
+    if not has_paid_command_access(event.sender_id):
+        await event.reply("🔒 /rec is available to admins and active paid users only.")
         return
 
     playlist_id_text = event.pattern_match.group(1).strip()
@@ -2221,6 +2262,9 @@ async def batch_playlist(event):
     DRM-protected or otherwise inaccessible entries fail normally and are skipped.
     """
     if not await check_user(event):
+        return
+    if not has_paid_command_access(event.sender_id):
+        await event.reply("🔒 /batch is available to admins and active paid users only.")
         return
     url = event.pattern_match.group(1).strip()
     queued = getattr(bot, "_batch_queue", {}).pop(event.sender_id, None)
@@ -2587,6 +2631,9 @@ async def process_batch_queue(event, url, entries, quality, status, metadata_cac
 @bot.on(events.CallbackQuery(pattern=rb"batchq\|(.+)"))
 async def batch_quality_selected(event):
     user_id = event.sender_id
+    if not has_paid_command_access(user_id):
+        await event.answer("Active paid plan or admin access required.", alert=True)
+        return
     pending = getattr(bot, "_pending_batches", {}).get(event.message_id)
     if not pending or pending.get("user_id") != user_id:
         await event.answer("Batch session expired or not yours.", alert=True)
