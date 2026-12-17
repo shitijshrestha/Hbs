@@ -820,24 +820,26 @@ class VideoDownloader:
         if self.proxy:
             opts["proxy"] = self.proxy
 
-        # Pick a platform-specific Netscape cookies file automatically.
-        # Filenames are matched case-insensitively; files may be in the configured
-        # cookies_dir, a ./cookies folder, or the script directory.
+        # The admin /addcookies upload is saved as the shared cookies.txt file.
+        # Prefer that freshly uploaded file for every supported site so a stale
+        # youtube_cookies.txt/vimeo_cookies.txt cannot silently override it.
+        # Platform-specific files remain fallbacks when no shared upload exists.
         host = (urlparse(url).hostname or "").lower() if url else ""
-        cookie_names = []
+        cookie_names = ["cookies.txt"]
         if "dailymotion." in host:
-            cookie_names = ["dailymotion_cookies.txt"]
+            cookie_names.append("dailymotion_cookies.txt")
         elif "vimeo.com" in host:
-            cookie_names = ["vimeo_cookies.txt"]
+            cookie_names.append("vimeo_cookies.txt")
         elif host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-            cookie_names = ["youtube_cookies.txt"]
+            cookie_names.append("youtube_cookies.txt")
         elif host.endswith(("hotstar.com", "jiohotstar.com")):
-            cookie_names = ["hotstar_cookies.txt", "hotstar.cookies.txt"]
             if self.hotstar_cookiefile:
-                cookie_names.insert(0, os.path.basename(self.hotstar_cookiefile))
-        # Generic cookies.txt is a fallback only; platform-specific files win.
-        cookie_names.append(os.path.basename(self.cookiefile) if self.cookiefile else "cookies.txt")
-        cookie_names.append("cookies.txt")
+                cookie_names.append(os.path.basename(self.hotstar_cookiefile))
+            cookie_names.extend(["hotstar_cookies.txt", "hotstar.cookies.txt"])
+        if self.cookiefile:
+            cookie_names.append(os.path.basename(self.cookiefile))
+        # Keep order while removing duplicate names.
+        cookie_names = list(dict.fromkeys(cookie_names))
 
         search_dirs = list(dict.fromkeys([
             self.cookies_dir,
@@ -864,18 +866,17 @@ class VideoDownloader:
             if selected_cookie:
                 break
 
-        # Explicit environment path is useful on hosted servers where the cookie
-        # file is mounted outside the project directory.
-        # YouTube may use its own cookie export; generic YTDLP_COOKIEFILE remains fallback.
+        # Environment paths are a fallback only. Do not override the shared
+        # cookies.txt uploaded through /addcookies with an older environment file.
         env_cookie = (os.getenv("YOUTUBE_COOKIEFILE") if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) else None)
         env_cookie = env_cookie or os.getenv("YTDLP_COOKIEFILE")
-        if env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
+        if not selected_cookie and env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
             selected_cookie = os.path.abspath(os.path.expanduser(env_cookie))
         if selected_cookie:
             opts["cookiefile"] = selected_cookie
             logger.info("Using cookies file: %s", selected_cookie)
         elif self.cookiefile and os.path.isfile(self.cookiefile):
-            opts["cookiefile"] = self.cookiefile
+            opts["cookiefile"] = os.path.abspath(self.cookiefile)
         else:
             logger.info("No matching cookie file found for host %s; continuing without cookies.", host)
 
