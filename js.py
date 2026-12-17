@@ -1022,8 +1022,8 @@ class VideoDownloader:
                 if record_duration is not None:
                     if not ffmpeg_available:
                         return DownloadResult(success=False, error="FFmpeg is required for duration-limited recording. Install FFmpeg first.")
-                    if record_duration < 1 or record_duration > 3600:
-                        return DownloadResult(success=False, error="Recording duration must be between 1 and 3600 seconds.")
+                    if record_duration < 1:
+                        return DownloadResult(success=False, error="Recording duration must be at least 1 second.")
                     # Capture only the requested opening segment of an accessible, authorized VOD.
                     opts["download_ranges"] = lambda info, ydl: [{"start_time": 0, "end_time": record_duration}]
                     opts["force_keyframes_at_cuts"] = True
@@ -1516,21 +1516,20 @@ async def cmd_start(event):
     if not await check_user(event):
         return
     welcome = (
-        "🚀 **SHITIJ OTT VIDEO DOWNLOADER**\n\n"
+        "🚀 **URL Uploader OTT VIDEO DOWNLOADER**\n\n"
         "Send a supported video, episode, movie, or playlist link. Choose a quality and the bot will download and upload it.\n\n"
         "🎬 **OTT & Website Support**\n"
-        "• SonyLIV and GilliTV (when supported by the extractor)\n"
-        "• JioHotstar / Hotstar\n"
+        "• SonyLIV\n"
         "• YouTube\n"
-        "• Instagram, Dailymotion, Bilibili, Vimeo\n"
-        "• Google Drive, Gofile, Telegram posts\n"
-        "• M3U8/HLS and other public yt-dlp-supported sites\n\n"
+        "• Instagram, Dailymotion\n"
+        "• Google Drive\n"
+        "• M3U8 and other public yt-dlp-supported sites\n\n"
         "⭐ **Features**\n"
         "• Best available quality and selectable resolutions\n"
         "• Audio-only download where supported\n"
         "• Video thumbnail attached when available (or a frame from the video)\n"
         "• Same release filename shown as the Telegram caption\n"
-        "• Upload to your chat and configured dump channel\n"
+        "• Upload to your Telegram chat\n"
         "• Multi-link and playlist downloads\n\n"
         "📖 Send /help to see every command.\n"
         "💎 Send /plan for subscription details."
@@ -1555,29 +1554,128 @@ async def cmd_help(event):
         "`/record URL 00:00:10 Title` — Save a segment from a video URL.\n"
         "`/rec CHANNEL_ID DURATION TITLE` — Record a clip (admins and paid users).\n\n"
         "**HOW TO DOWNLOAD**\n"
-        "1. Send a supported HTTP/HTTPS video link.\n"
+        "1. Send a supported video link.\n"
         "2. Choose a resolution, Best Quality, or Audio Only.\n"
         "3. Wait for download and upload to finish.\n\n"
         "**UPLOAD DETAILS**\n"
-        "• Final filename is also used as the Telegram caption.\n"
-        "• Thumbnail is attached when the website provides one; otherwise the bot tries to create one from the video.\n"
-        "• The video is sent to your chat and, when configured, the dump channel.\n\n"
+        "• Final filename is also used as the Telegram caption.\n\n"
         "**ADMIN COMMANDS**\n"
         "`/addplaylist URL` — Import an M3U/M3U8 channel list or save a supported video playlist.\n"
         "`/p SEARCH` — Search imported channels (admins and paid users).\n"
         "`/rec CHANNEL_ID 00:00:10 Title` — Record a channel for the requested duration (admins and paid users).\n"
         "`/stats` — View bot statistics.\n"
         "`/addpaid USER_ID DAYS` — Grant paid access.\n"
-        "`/broadcast MESSAGE` — Send a message to bot users (or reply to a message with `/broadcast`).\n"
+        "`/broadcast MESSAGE` — Send a message to bot users (or reply to a message with /broadcast).\n"
         "`/ban USER_ID` — Ban a user.\n"
-        "`/unban USER_ID` — Remove a user ban.\n\n"
+        "`/unban USER_ID` — Remove a user ban.\n"
+        "`/addcookies` — Upload/replace the shared cookies.txt file (admin only).\n\n"
         "**SUPPORTED SOURCES**\n"
-        "SonyLIV, GilliTV, JioHotstar/Hotstar, YouTube, Instagram, Google Drive, Gofile, Telegram posts, M3U8/HLS, Dailymotion, Bilibili, Vimeo, and other sites supported by yt-dlp.\n\n"
-        "**IMPORTANT**\n"
-        "The bot must be allowed to access the link. Private Telegram posts require access. Login, regional restrictions, expired links, DRM, or platform changes can prevent downloading. YouTube may require your own fresh Netscape-format cookies file.\n\n"
-        "For subscription help, use `/plan` or contact @Shitijbro.",
+        "SonyLIV, GilliTV, YouTube, Google Drive, M3U8, Dailymotion and other sites supported by yt-dlp.\n\n"
+        "For subscription help, use /plan or contact @Shitijbro.",
         parse_mode="md",
     )
+
+
+
+# =========================================
+# Admin-only shared cookies.txt uploader
+# =========================================
+
+_pending_cookie_uploads: set[int] = set()
+MAX_COOKIE_FILE_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
+@bot.on(events.NewMessage(pattern=r"(?i)^/addcookies(?:@\w+)?$"))
+async def cmd_addcookies(event):
+    if not event.is_private:
+        return await event.reply("🔒 Please send /addcookies in a private chat with the bot.")
+    if not is_admin(event.sender_id):
+        return await event.reply("⛔ Admin only.")
+    _pending_cookie_uploads.add(int(event.sender_id))
+    await event.reply(
+        "🍪 **Cookie upload requested**\n\n"
+        "Now send your website/OTT cookies as a `.txt` document in this chat.\n"
+        "The file must be in Netscape cookies.txt format.\n\n"
+        "✅ It will be saved privately as `cookies.txt` and used automatically "
+        "for supported next downloads.\n"
+        "🔒 Cookie contents will never be shown in chat or written to logs."
+    )
+
+
+@bot.on(events.NewMessage(func=lambda e: bool(e.file)))
+async def receive_cookie_document(event):
+    user_id = int(event.sender_id or 0)
+    if not event.is_private or user_id not in _pending_cookie_uploads:
+        return
+    if not is_admin(user_id):
+        _pending_cookie_uploads.discard(user_id)
+        return await event.reply("⛔ Admin only.")
+
+    document = event.file
+    file_name = (getattr(document, "name", None) or "").strip()
+    if not file_name.lower().endswith(".txt"):
+        return await event.reply("❌ Please upload a `.txt` cookie document.")
+    file_size = int(getattr(document, "size", 0) or 0)
+    if file_size <= 0 or file_size > MAX_COOKIE_FILE_BYTES:
+        return await event.reply("❌ Cookie file must be between 1 byte and 2 MB.")
+
+    status = await event.reply("🔐 Receiving cookie file securely...")
+    try:
+        cookie_data = await event.download_media(bytes)
+        if not isinstance(cookie_data, (bytes, bytearray)):
+            raise ValueError("Could not read the uploaded document.")
+        cookie_data = bytes(cookie_data)
+        if not cookie_data or len(cookie_data) > MAX_COOKIE_FILE_BYTES:
+            raise ValueError("Invalid cookie file size.")
+
+        # Accept standard Netscape cookie exports; never echo or log file contents.
+        try:
+            cookie_text = cookie_data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            cookie_text = cookie_data.decode("latin-1")
+        lines = [line for line in cookie_text.splitlines() if line.strip()]
+        has_header = any(
+            line.strip() in (
+                "# Netscape HTTP Cookie File",
+                "# HTTP Cookie File",
+                "# Netscape HTTP Cookie File (https://curl.se/docs/http-cookies.html)",
+            )
+            for line in lines[:10]
+        )
+        has_cookie_rows = any(
+            not line.lstrip().startswith("#") and len(line.split("\t")) >= 7
+            for line in lines
+        )
+        if not has_header or not has_cookie_rows:
+            raise ValueError("This is not a valid Netscape-format cookies.txt export.")
+
+        cookie_dir = Path(downloader.cookies_dir)
+        cookie_dir.mkdir(parents=True, exist_ok=True)
+        target = cookie_dir / "cookies.txt"
+        temp_target = cookie_dir / ".cookies.txt.uploading"
+        with open(temp_target, "wb") as out:
+            out.write(cookie_data)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.chmod(temp_target, 0o600)
+        except OSError:
+            pass
+        os.replace(temp_target, target)
+        _pending_cookie_uploads.discard(user_id)
+
+        await status.edit(
+            "✅ **Cookies saved successfully!**\n\n"
+            "File: `cookies.txt`\n"
+            "Next supported download will automatically try these cookies.\n"
+            "🔒 Cookie contents were not displayed."
+        )
+    except Exception as exc:
+        logger.warning("Admin cookie upload failed for user %s: %s", user_id, type(exc).__name__)
+        await status.edit(
+            "❌ Cookie upload failed. Please check that this is a valid "
+            "Netscape-format `.txt` export and try again."
+        )
 
 
 @bot.on(events.NewMessage(pattern=r"(?i)^/plan(?:@\w+)?$"))
@@ -1763,7 +1861,7 @@ async def cmd_stop(event):
 # Duration-limited recording command
 # =========================================
 
-@bot.on(events.NewMessage(pattern=r"(?is)^/record(?:@\w+)?\s+(https?://\S+)\s+(\d{1,2}:\d{2}:\d{2}|\d{1,2}:\d{2}|\d+)\s+(.+?)\s*$"))
+@bot.on(events.NewMessage(pattern=r"(?is)^/record(?:@\w+)?\s+(https?://\S+)\s+(\d{1,6}:\d{2}:\d{2}|\d{1,6}:\d{2}|\d+)\s+(.+?)\s*$"))
 async def record_video(event):
     """Save the first requested duration of an accessible, authorized video and upload it as a Telegram video."""
     if not await check_user(event):
@@ -1785,10 +1883,14 @@ async def record_video(event):
             seconds = parts[0] * 60 + parts[1]
         else:
             seconds = parts[0]
-        if seconds < 1 or seconds > 3600:
+        if len(parts) == 3 and (parts[1] > 59 or parts[2] > 59):
+            raise ValueError
+        if len(parts) == 2 and parts[1] > 59:
+            raise ValueError
+        if seconds < 1:
             raise ValueError
     except ValueError:
-        await event.reply("❌ Duration must be 1–3600 seconds, e.g. `00:00:10`.", parse_mode="md")
+        await event.reply("❌ Invalid duration. Use HH:MM:SS, MM:SS, or seconds (e.g. `01:30:00`).", parse_mode="md")
         return
 
     user_id = event.sender_id
@@ -1823,12 +1925,6 @@ async def record_video(event):
             return
         if not thumb_path:
             thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"record_{user_id}_{int(time.time())}")
-        max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
-        if result.file_size > max_size:
-            cleanup_file(result.file_path)
-            db.update_download(db_id, "too_large")
-            await status.edit("❌ Recorded file exceeds the configured Telegram upload size limit.")
-            return
         ext = os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
         # Keep the exact same release-style filename used by normal and batch downloads.
         safe_name = generate_stylish_filename(title, "best", ext, url=url)
@@ -2046,12 +2142,12 @@ def parse_record_duration(value: str) -> int:
         total = parts[0]
     else:
         raise ValueError("Invalid duration.")
-    if total < 1 or total > 3600:
-        raise ValueError("Duration must be between 1 and 3600 seconds.")
+    if total < 1:
+        raise ValueError("Duration must be at least 1 second.")
     return total
 
 
-@bot.on(events.NewMessage(pattern=r"(?is)^/rec(?:@\w+)?\s+(\d+)\s+(\d{1,2}:\d{2}:\d{2}|\d{1,3}:\d{2}|\d+)\s+(.+?)\s*$"))
+@bot.on(events.NewMessage(pattern=r"(?is)^/rec(?:@\w+)?\s+(\d+)\s+(\d{1,6}:\d{2}:\d{2}|\d{1,6}:\d{2}|\d+)\s+(.+?)\s*$"))
 async def admin_record_playlist_video(event):
     """Record up to the requested duration from the first accessible video in a saved playlist."""
     if not has_paid_command_access(event.sender_id):
@@ -2196,11 +2292,6 @@ async def admin_record_playlist_video(event):
 
         if not thumb_path:
             thumb_path = await make_video_thumbnail(result.file_path, downloader.output_dir, f"playlist_rec_{user_id}_{int(time.time())}")
-        max_size = int(dl_config.get("max_file_size_mb", 2000)) * 1024 * 1024
-        if result.file_size > max_size:
-            cleanup_file(result.file_path)
-            db.update_download(db_id, "too_large")
-            raise RuntimeError(f"Recorded file is too large ({format_size(result.file_size)}).")
 
         ext = os.path.splitext(result.file_path)[1].lstrip(".") or "mp4"
         safe_name = generate_stylish_filename(title, "best", ext, url=video_url)
@@ -2266,7 +2357,17 @@ async def batch_playlist(event):
     if not has_paid_command_access(event.sender_id):
         await event.reply("🔒 /batch is available to admins and active paid users only.")
         return
-    url = event.pattern_match.group(1).strip()
+    raw_playlist_arg = event.pattern_match.group(1).strip()
+    range_match = re.match(r"^(https?://.+?)(?:\*(\d+)\*(\d+))?$", raw_playlist_arg)
+    if not range_match:
+        await event.reply("❌ Invalid playlist URL/range. Example: `/batch https://youtube.com/playlist?list=ID*1*10`", parse_mode="md")
+        return
+    url = range_match.group(1).strip()
+    range_start = int(range_match.group(2) or 1)
+    range_end = int(range_match.group(3) or 0)
+    if range_end and (range_start < 1 or range_end < range_start):
+        await event.reply("❌ Invalid playlist range. Example: `*1*10` or `*11*20`.")
+        return
     queued = getattr(bot, "_batch_queue", {}).pop(event.sender_id, None)
     if queued and queued.get("url") == url:
         event._batch_quality = queued.get("quality", "best")
@@ -2279,48 +2380,68 @@ async def batch_playlist(event):
         await event.reply(f"⏳ Your active-session limit is {MAX_CONCURRENT}. Please wait.")
         return
 
-    max_items = max(1, min(int(dl_config.get("max_batch_items", 20)), 100))
-    status = await event.reply("🔎 **Reading playlist entries...**", parse_mode="md")
+    configured_max = max(1, min(int(dl_config.get("max_batch_items", 20)), 100))
+    max_items = (range_end - range_start + 1) if range_end else configured_max
+    status = await event.reply("🔎 **Reading playlist entries in safe 10-video ranges...**", parse_mode="md")
 
     def _extract_playlist():
-        opts = downloader._get_base_opts(url)
-        opts.update({
-            "noplaylist": False,
-            "extract_flat": "in_playlist",
-            "skip_download": True,
-            "ignoreerrors": True,
-            "lazy_playlist": False,
-            "extractor_retries": 5,
-        })
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-        if not info:
-            return [], "No playlist information returned."
-        entries = info.get("entries")
-        if entries is None:
-            # A single-video URL is not silently treated as a playlist.
-            return [], "This URL did not return a playlist."
         results = []
-        for entry in entries:
-            if not entry:
-                continue
-            entry_url = entry.get("webpage_url") or entry.get("original_url") or entry.get("url")
-            if entry_url and not str(entry_url).startswith(("http://", "https://")):
-                ie_key = (entry.get("ie_key") or entry.get("extractor_key") or "").lower()
-                entry_id = entry.get("id") or entry_url
-                if "youtube" in ie_key or "youtube" in str(entry.get("url", "")).lower():
-                    entry_url = "https://www.youtube.com/watch?v=" + str(entry_id)
-                elif str(entry_url).startswith("//"):
-                    entry_url = "https:" + str(entry_url)
-                else:
-                    # Flat extractors sometimes expose a relative URL. Resolve it
-                    # against the playlist page rather than dropping the entry.
-                    from urllib.parse import urljoin
-                    entry_url = urljoin(url, str(entry_url))
-            if entry_url:
-                results.append((str(entry_url), str(entry.get("title") or "Video")))
-            if len(results) >= max_items:
+        seen_urls = set()
+        first_info = None
+        # YouTube playlist range requests are capped at 10 items. Fetch each
+        # consecutive window separately instead of requesting e.g. 1:20 at once.
+        window_start = range_start
+        final_index = range_start + max_items - 1
+        while window_start <= final_index:
+            window_end = min(window_start + 9, final_index)
+            opts = downloader._get_base_opts(url)
+            opts.update({
+                "noplaylist": False,
+                "extract_flat": "in_playlist",
+                "skip_download": True,
+                "ignoreerrors": True,
+                "lazy_playlist": False,
+                "extractor_retries": 5,
+                "playlist_items": f"{window_start}:{window_end}",
+            })
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if not info:
+                if not results:
+                    return [], "No playlist information returned."
                 break
+            if first_info is None:
+                first_info = info
+            entries = info.get("entries")
+            if entries is None:
+                if not results:
+                    return [], "This URL did not return a playlist."
+                break
+            added_this_window = 0
+            for entry in entries:
+                if not entry:
+                    continue
+                entry_url = entry.get("webpage_url") or entry.get("original_url") or entry.get("url")
+                if entry_url and not str(entry_url).startswith(("http://", "https://")):
+                    ie_key = (entry.get("ie_key") or entry.get("extractor_key") or "").lower()
+                    entry_id = entry.get("id") or entry_url
+                    if "youtube" in ie_key or "youtube" in str(entry.get("url", "")).lower() or "youtube.com" in url:
+                        entry_url = "https://www.youtube.com/watch?v=" + str(entry_id)
+                    elif str(entry_url).startswith("//"):
+                        entry_url = "https:" + str(entry_url)
+                    else:
+                        entry_url = urljoin(url, str(entry_url))
+                if entry_url:
+                    normalized_url = str(entry_url)
+                    if normalized_url not in seen_urls:
+                        results.append((normalized_url, str(entry.get("title") or "Video")))
+                        seen_urls.add(normalized_url)
+                        added_this_window += 1
+                if len(results) >= max_items:
+                    break
+            if added_this_window == 0 or len(entries) < (window_end - window_start + 1):
+                break
+            window_start = window_end + 1
         return results, None
 
     try:
