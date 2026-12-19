@@ -866,9 +866,9 @@ class VideoDownloader:
         host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
         cookie_names = []
         if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-            cookie_names.extend(["youtube.cookies.txt", "youtube_cookies.txt", "youtube.txt"])
+            cookie_names.extend(["youtube.cookies.txt", "youtube_cookies.txt", "youtube.cookie.txt", "youtube.txt"])
         elif host.endswith(("bilibili.com", "b23.tv", "bili.im")):
-            cookie_names.extend(["bilibili.cookies.txt", "Bilibili.cookies.txt", "bilibili_cookies.txt", "bilibili.txt"])
+            cookie_names.extend(["bilibili.cookies.txt", "Bilibili.cookies.txt", "bilibili_cookies.txt", "bilibili.cookie.txt", "bilibili.txt"])
         elif "dailymotion." in host or host == "dai.ly":
             cookie_names.extend(["dailymotion.cookies.txt", "dailymotion_cookies.txt"])
         elif host.endswith("vimeo.com"):
@@ -889,6 +889,8 @@ class VideoDownloader:
             os.path.join(self.cookies_dir, "cookies"),
             os.path.dirname(os.path.abspath(__file__)),
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "Cookie"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "Cookies"),
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploader"),
             os.path.join(os.path.dirname(os.path.abspath(__file__)), ".jota", "uploader"),
             "/storage/emulated/0/.jota/uploader",
@@ -916,8 +918,10 @@ class VideoDownloader:
         if not selected_cookie and env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
             selected_cookie = os.path.abspath(os.path.expanduser(env_cookie))
         if selected_cookie:
-            opts["cookiefile"] = selected_cookie
-            logger.info("Using cookies file: %s", selected_cookie)
+            opts["cookiefile"] = os.path.abspath(selected_cookie)
+            logger.info("Using platform cookie file: %s (exists=%s, bytes=%s)",
+                        os.path.basename(selected_cookie), os.path.isfile(selected_cookie),
+                        os.path.getsize(selected_cookie) if os.path.isfile(selected_cookie) else 0)
         elif self.cookiefile and os.path.isfile(self.cookiefile):
             opts["cookiefile"] = os.path.abspath(self.cookiefile)
         else:
@@ -968,13 +972,26 @@ class VideoDownloader:
                 return None, f"Telegram link error: {e}"
         opts = self._get_base_opts(url)
         opts["skip_download"] = True
+        # Explicit extractor retry helps transient Bilibili API responses. Keep this
+        # limited to metadata extraction; authentication still depends on valid cookies.
+        if (urlparse(url).hostname or "").lower().removeprefix("www.").endswith("bilibili.com"):
+            opts.setdefault("extractor_retries", 5)
+            opts.setdefault("http_headers", {}).update({
+                "Referer": "https://www.bilibili.com/",
+                "Origin": "https://www.bilibili.com",
+            })
 
         def _extract():
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
                     if info is None:
-                        return None, "Extraction returned empty content info."
+                        return None, (
+                            "yt-dlp returned no video metadata. Update yt-dlp to the latest version; "
+                            "for Bilibili, verify the share link resolves to a public video and try again."
+                        )
+                    if not isinstance(info, dict):
+                        return None, f"yt-dlp returned unexpected metadata type: {type(info).__name__}."
 
                     formats = []
                     raw_formats = info.get("formats") or []
@@ -1031,8 +1048,17 @@ class VideoDownloader:
                     )
                     return v_info, None
             except Exception as e:
-                logger.error(f"Metadata acquisition failure for {url}: {e}")
-                return None, str(e)
+                # Keep the full traceback: Bilibili extractor/API regressions often
+                # surface as a bare NoneType error without the failing frame.
+                logger.exception("Metadata acquisition failure for %s", url)
+                message = str(e) or type(e).__name__
+                if "bilibili.com" in (urlparse(url).hostname or "").lower() and "NoneType" in message:
+                    message += (
+                        "\nBilibili metadata extraction failed inside yt-dlp. "
+                        "The full traceback is in bot.log; confirm yt-dlp is updated and "
+                        "that the share URL opens publicly in a browser."
+                    )
+                return None, message
 
         return await asyncio.to_thread(_extract)
 
@@ -1203,8 +1229,8 @@ class VideoDownloader:
                 logger.error(f"yt-dlp download failed: {e}")
                 return DownloadResult(success=False, error=str(e))
             except Exception as e:
-                logger.error(f"Unhandled yt-dlp exception: {e}")
-                return DownloadResult(success=False, error=str(e))
+                logger.exception("Unhandled yt-dlp download exception for %s", url)
+                return DownloadResult(success=False, error=str(e) or type(e).__name__)
 
         return await asyncio.to_thread(_download)
 
