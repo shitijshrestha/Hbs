@@ -860,11 +860,11 @@ class VideoDownloader:
         if self.proxy:
             opts["proxy"] = self.proxy
 
-        # Prefer the matching platform cookie export first, then shared cookies.txt.
-        # Filenames are matched case-insensitively, including the exact names used
-        # in the user's GitHub folder: youtube.cookies.txt and Bilibili.cookies.txt.
+        # The file most recently uploaded with /addcookies is cookies.txt.
+        # Prefer it over old platform-specific exports so a stale youtube.cookies.txt
+        # cannot silently override the admin's latest upload.
         host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
-        cookie_names = []
+        cookie_names = ["cookies.txt"]
         if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
             cookie_names.extend(["youtube.cookies.txt", "youtube_cookies.txt", "youtube.cookie.txt", "youtube.txt"])
         elif host.endswith(("bilibili.com", "b23.tv", "bili.im")):
@@ -877,8 +877,7 @@ class VideoDownloader:
             if self.hotstar_cookiefile:
                 cookie_names.append(os.path.basename(self.hotstar_cookiefile))
             cookie_names.extend(["hotstar.cookies.txt", "hotstar_cookies.txt"])
-        # Shared cookie file is a fallback, not a higher-priority override.
-        cookie_names.append("cookies.txt")
+        # Platform-specific exports are fallback choices when shared upload is absent.
         if self.cookiefile:
             cookie_names.append(os.path.basename(self.cookiefile))
         # Keep order while removing duplicate names.
@@ -896,14 +895,16 @@ class VideoDownloader:
             "/storage/emulated/0/.jota/uploader",
         ]))
         selected_cookie = None
-        for folder in search_dirs:
-            if not os.path.isdir(folder):
-                continue
-            try:
-                existing = {name.lower(): os.path.join(folder, name) for name in os.listdir(folder)}
-            except OSError:
-                continue
-            for wanted in cookie_names:
+        # Filename priority is global across every supported folder: shared cookies.txt
+        # always wins over an older platform-specific export, wherever it is stored.
+        for wanted in cookie_names:
+            for folder in search_dirs:
+                if not os.path.isdir(folder):
+                    continue
+                try:
+                    existing = {name.lower(): os.path.join(folder, name) for name in os.listdir(folder)}
+                except OSError:
+                    continue
                 candidate = existing.get(wanted.lower())
                 if candidate and os.path.isfile(candidate):
                     selected_cookie = candidate
@@ -927,6 +928,20 @@ class VideoDownloader:
         else:
             logger.info("No matching cookie file found for host %s; continuing without cookies.", host)
 
+        # YouTube login/challenge compatibility. web_safari is cookie-capable;
+        # EJS provides the player challenge solver when the runtime/dependency exists.
+        if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+            opts["extractor_args"] = {
+                "youtube": {
+                    "player_client": ["web_safari", "web"],
+                }
+            }
+            opts["remote_components"] = ["ejs:github"]
+            # yt-dlp uses an installed JS runtime to solve current YouTube challenges.
+            if shutil.which("deno"):
+                opts["js_runtimes"] = {"deno": {}}
+            elif shutil.which("node"):
+                opts["js_runtimes"] = {"node": {}}
         # Optional browser impersonation; requires yt-dlp's curl-cffi support.
         if self.impersonate:
             opts["impersonate"] = self.impersonate
@@ -972,6 +987,17 @@ class VideoDownloader:
                 return None, f"Telegram link error: {e}"
         opts = self._get_base_opts(url)
         opts["skip_download"] = True
+        # Diagnose a shared cookie upload that contains no YouTube/Google session rows.
+        host_for_cookie_check = (urlparse(url).hostname or "").lower()
+        cookie_path_for_check = opts.get("cookiefile")
+        if host_for_cookie_check.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) and cookie_path_for_check:
+            try:
+                with open(cookie_path_for_check, "r", encoding="utf-8", errors="replace") as cookie_in:
+                    cookie_domains = [line.split("\t", 1)[0].lower() for line in cookie_in if line.strip() and not line.lstrip().startswith("#") and "\t" in line]
+                if not any("youtube.com" in domain or "google.com" in domain or "youtube-nocookie.com" in domain for domain in cookie_domains):
+                    logger.warning("Selected cookie file has no YouTube/Google cookie domains: %s", os.path.basename(cookie_path_for_check))
+            except OSError:
+                logger.warning("Could not inspect selected cookie file for YouTube domain coverage.")
         # Explicit extractor retry helps transient Bilibili API responses. Keep this
         # limited to metadata extraction; authentication still depends on valid cookies.
         if (urlparse(url).hostname or "").lower().removeprefix("www.").endswith("bilibili.com"):
@@ -1052,6 +1078,12 @@ class VideoDownloader:
                 # surface as a bare NoneType error without the failing frame.
                 logger.exception("Metadata acquisition failure for %s", url)
                 message = str(e) or type(e).__name__
+                if "sign in to confirm" in message.lower() or "not a bot" in message.lower():
+                    message += (
+                        "\nYouTube rejected the request. Check that the selected cookies.txt contains fresh YouTube + Google login cookies, "
+                        "and that Deno or Node.js is installed for YouTube player challenge solving. "
+                        "Cookies cannot override an IP-level block or account verification challenge."
+                    )
                 if "bilibili.com" in (urlparse(url).hostname or "").lower() and "NoneType" in message:
                     message += (
                         "\nBilibili metadata extraction failed inside yt-dlp. "
@@ -1744,7 +1776,9 @@ async def receive_cookie_document(event):
         await status.edit(
             "✅ **Cookies saved successfully!**\n\n"
             "File: `cookies.txt`\n"
-            "Next supported download will automatically try these cookies.\n"
+            f"Saved path: `{target}`\n"
+            f"File size: `{len(cookie_data)} bytes`\n"
+            "The latest upload is preferred over older platform cookie files.\n"
             "🔒 Cookie contents were not displayed."
         )
     except Exception as exc:
@@ -3231,3 +3265,4 @@ async def main():
 if __name__ == "__main__":
     with bot:
         bot.loop.run_until_complete(main())
+
