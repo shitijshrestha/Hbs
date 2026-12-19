@@ -1,4 +1,3 @@
-import os
 import sys
 import re
 import time
@@ -43,7 +42,7 @@ def setup_logging(level: str = "INFO", log_file: str = "bot.log"):
 
 DEFAULT_ALLOWED_DOMAINS = [
     "youtube.com", "youtu.be", "youtube-nocookie.com",
-    "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv", "bili.im",
+    "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv",
     "vimeo.com", "hotstar.com", "jiohotstar.com",
     "instagram.com", "drive.google.com", "docs.google.com",
     "gofile.io", "telegram.me", "t.me",
@@ -117,7 +116,7 @@ def get_source_tag(url: str) -> str:
         return "TELEGRAM"
     if host.endswith(("dailymotion.com", "dai.ly")):
         return "DAILYMOTION"
-    if host.endswith(("bilibili.com", "b23.tv", "bili.im")):
+    if host.endswith(("bilibili.com", "b23.tv")):
         return "BILIBILI"
     if host.endswith("vimeo.com"):
         return "VIMEO"
@@ -767,6 +766,7 @@ class VideoInfo:
     thumbnail: str = ""
     url: str = ""
     formats: list = field(default_factory=list)
+    audio_formats: list = field(default_factory=list)
     description: str = ""
     webpage_url: str = ""
     video_id: str = ""
@@ -814,32 +814,6 @@ class VideoDownloader:
         ensure_dir(self.output_dir)
         self.telegram_client = None
 
-    @staticmethod
-    def _resolve_bilibili_short_url(url: str) -> str:
-        """Resolve bili.im/b23.tv redirects before yt-dlp metadata extraction."""
-        host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
-        if host not in {"bili.im", "b23.tv"}:
-            return url
-        try:
-            request = urllib.request.Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"},
-            )
-            with urllib.request.urlopen(request, timeout=15) as response:
-                final_url = response.geturl()
-                body = response.read(512 * 1024).decode("utf-8", errors="replace")
-            final_host = (urlparse(final_url).hostname or "").lower()
-            if final_host.endswith("bilibili.com"):
-                return final_url
-            # Some shorteners return a landing page instead of an HTTP redirect.
-            match = re.search(r'https?://(?:www\.)?bilibili\.com/(?:video|bangumi/play)/[^\s\"\'<>]+', body, re.I)
-            if match:
-                return unescape(match.group(0)).rstrip("),.;")
-            return final_url if final_host.endswith(("b23.tv", "bili.im")) else url
-        except Exception as exc:
-            logger.warning("Could not resolve Bilibili short URL %s: %s", url, exc)
-            return url
-
     def _get_base_opts(self, url: str = None) -> dict:
         opts = {
             "quiet": True,
@@ -860,24 +834,22 @@ class VideoDownloader:
         if self.proxy:
             opts["proxy"] = self.proxy
 
-        # The file most recently uploaded with /addcookies is cookies.txt.
-        # Prefer it over old platform-specific exports so a stale youtube.cookies.txt
-        # cannot silently override the admin's latest upload.
-        host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
+        # The admin /addcookies upload is saved as the shared cookies.txt file.
+        # Prefer that freshly uploaded file for every supported site so a stale
+        # youtube_cookies.txt/vimeo_cookies.txt cannot silently override it.
+        # Platform-specific files remain fallbacks when no shared upload exists.
+        host = (urlparse(url).hostname or "").lower() if url else ""
         cookie_names = ["cookies.txt"]
-        if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-            cookie_names.extend(["youtube.cookies.txt", "youtube_cookies.txt", "youtube.cookie.txt", "youtube.txt"])
-        elif host.endswith(("bilibili.com", "b23.tv", "bili.im")):
-            cookie_names.extend(["bilibili.cookies.txt", "Bilibili.cookies.txt", "bilibili_cookies.txt", "bilibili.cookie.txt", "bilibili.txt"])
-        elif "dailymotion." in host or host == "dai.ly":
-            cookie_names.extend(["dailymotion.cookies.txt", "dailymotion_cookies.txt"])
-        elif host.endswith("vimeo.com"):
-            cookie_names.extend(["vimeo.cookies.txt", "vimeo_cookies.txt"])
+        if "dailymotion." in host:
+            cookie_names.append("dailymotion_cookies.txt")
+        elif "vimeo.com" in host:
+            cookie_names.append("vimeo_cookies.txt")
+        elif host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+            cookie_names.append("youtube_cookies.txt")
         elif host.endswith(("hotstar.com", "jiohotstar.com")):
             if self.hotstar_cookiefile:
                 cookie_names.append(os.path.basename(self.hotstar_cookiefile))
-            cookie_names.extend(["hotstar.cookies.txt", "hotstar_cookies.txt"])
-        # Platform-specific exports are fallback choices when shared upload is absent.
+            cookie_names.extend(["hotstar_cookies.txt", "hotstar.cookies.txt"])
         if self.cookiefile:
             cookie_names.append(os.path.basename(self.cookiefile))
         # Keep order while removing duplicate names.
@@ -888,23 +860,19 @@ class VideoDownloader:
             os.path.join(self.cookies_dir, "cookies"),
             os.path.dirname(os.path.abspath(__file__)),
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "Cookie"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "Cookies"),
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploader"),
             os.path.join(os.path.dirname(os.path.abspath(__file__)), ".jota", "uploader"),
             "/storage/emulated/0/.jota/uploader",
         ]))
         selected_cookie = None
-        # Filename priority is global across every supported folder: shared cookies.txt
-        # always wins over an older platform-specific export, wherever it is stored.
-        for wanted in cookie_names:
-            for folder in search_dirs:
-                if not os.path.isdir(folder):
-                    continue
-                try:
-                    existing = {name.lower(): os.path.join(folder, name) for name in os.listdir(folder)}
-                except OSError:
-                    continue
+        for folder in search_dirs:
+            if not os.path.isdir(folder):
+                continue
+            try:
+                existing = {name.lower(): os.path.join(folder, name) for name in os.listdir(folder)}
+            except OSError:
+                continue
+            for wanted in cookie_names:
                 candidate = existing.get(wanted.lower())
                 if candidate and os.path.isfile(candidate):
                     selected_cookie = candidate
@@ -919,29 +887,13 @@ class VideoDownloader:
         if not selected_cookie and env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
             selected_cookie = os.path.abspath(os.path.expanduser(env_cookie))
         if selected_cookie:
-            opts["cookiefile"] = os.path.abspath(selected_cookie)
-            logger.info("Using platform cookie file: %s (exists=%s, bytes=%s)",
-                        os.path.basename(selected_cookie), os.path.isfile(selected_cookie),
-                        os.path.getsize(selected_cookie) if os.path.isfile(selected_cookie) else 0)
+            opts["cookiefile"] = selected_cookie
+            logger.info("Using cookies file: %s", selected_cookie)
         elif self.cookiefile and os.path.isfile(self.cookiefile):
             opts["cookiefile"] = os.path.abspath(self.cookiefile)
         else:
             logger.info("No matching cookie file found for host %s; continuing without cookies.", host)
 
-        # YouTube login/challenge compatibility. web_safari is cookie-capable;
-        # EJS provides the player challenge solver when the runtime/dependency exists.
-        if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-            opts["extractor_args"] = {
-                "youtube": {
-                    "player_client": ["web_safari", "web"],
-                }
-            }
-            opts["remote_components"] = ["ejs:github"]
-            # yt-dlp uses an installed JS runtime to solve current YouTube challenges.
-            if shutil.which("deno"):
-                opts["js_runtimes"] = {"deno": {}}
-            elif shutil.which("node"):
-                opts["js_runtimes"] = {"node": {}}
         # Optional browser impersonation; requires yt-dlp's curl-cffi support.
         if self.impersonate:
             opts["impersonate"] = self.impersonate
@@ -955,7 +907,6 @@ class VideoDownloader:
 
     async def get_info(self, url: str) -> Tuple[Optional[VideoInfo], Optional[str]]:
         """Fetch metadata, returning a tuple of (VideoInfo, OptionalErrorString)."""
-        url = self._resolve_bilibili_short_url(url)
         tg_link = parse_telegram_message_url(url)
         if tg_link:
             if not self.telegram_client:
@@ -987,48 +938,28 @@ class VideoDownloader:
                 return None, f"Telegram link error: {e}"
         opts = self._get_base_opts(url)
         opts["skip_download"] = True
-        # Diagnose a shared cookie upload that contains no YouTube/Google session rows.
-        host_for_cookie_check = (urlparse(url).hostname or "").lower()
-        cookie_path_for_check = opts.get("cookiefile")
-        if host_for_cookie_check.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) and cookie_path_for_check:
-            try:
-                with open(cookie_path_for_check, "r", encoding="utf-8", errors="replace") as cookie_in:
-                    cookie_domains = [line.split("\t", 1)[0].lower() for line in cookie_in if line.strip() and not line.lstrip().startswith("#") and "\t" in line]
-                if not any("youtube.com" in domain or "google.com" in domain or "youtube-nocookie.com" in domain for domain in cookie_domains):
-                    logger.warning("Selected cookie file has no YouTube/Google cookie domains: %s", os.path.basename(cookie_path_for_check))
-            except OSError:
-                logger.warning("Could not inspect selected cookie file for YouTube domain coverage.")
-        # Explicit extractor retry helps transient Bilibili API responses. Keep this
-        # limited to metadata extraction; authentication still depends on valid cookies.
-        if (urlparse(url).hostname or "").lower().removeprefix("www.").endswith("bilibili.com"):
-            opts.setdefault("extractor_retries", 5)
-            opts.setdefault("http_headers", {}).update({
-                "Referer": "https://www.bilibili.com/",
-                "Origin": "https://www.bilibili.com",
-            })
 
         def _extract():
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
                     if info is None:
-                        return None, (
-                            "yt-dlp returned no video metadata. Update yt-dlp to the latest version; "
-                            "for Bilibili, verify the share link resolves to a public video and try again."
-                        )
-                    if not isinstance(info, dict):
-                        return None, f"yt-dlp returned unexpected metadata type: {type(info).__name__}."
+                        return None, "Extraction returned empty content info."
 
                     formats = []
-                    raw_formats = info.get("formats") or []
-                    for f in raw_formats:
-                        # Some extractors return empty/null format entries; ignore them
-                        # rather than crashing metadata selection for the whole video.
-                        if not isinstance(f, dict):
-                            continue
+                    audio_formats = []
+                    for f in info.get("formats", []):
                         height = f.get("height")
-                        format_id_value = f.get("format_id")
-                        if height and format_id_value and f.get("vcodec") != "none":
+                        if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none"):
+                            abr = f.get("abr") or f.get("tbr") or 0
+                            audio_formats.append({
+                                "format_id": str(f.get("format_id", "")),
+                                "label": str(f.get("language") or f.get("format_note") or "Audio"),
+                                "abr": int(abr) if abr else 0,
+                                "ext": f.get("ext", "m4a"),
+                                "filesize": f.get("filesize") or f.get("filesize_approx", 0),
+                            })
+                        if height and f.get("vcodec") != "none":
                             label = f"{height}p"
                             
                             # Parse bitrates
@@ -1038,7 +969,7 @@ class VideoDownloader:
                             bitrate_str = f"~{int(tbr)}kbps" if tbr else "N/A"
 
                             formats.append({
-                                "format_id": format_id_value,
+                                "format_id": f["format_id"],
                                 "label": label,
                                 "height": height,
                                 "ext": f.get("ext", "mp4"),
@@ -1054,6 +985,10 @@ class VideoDownloader:
                         if fmt["height"] not in seen:
                             seen[fmt["height"]] = fmt
                     unique_formats = sorted(seen.values(), key=lambda x: x["height"], reverse=True)
+                    audio_seen = {}
+                    for audio in sorted(audio_formats, key=lambda x: (x["abr"], x["filesize"]), reverse=True):
+                        audio_seen.setdefault((audio["label"], audio["ext"]), audio)
+                    unique_audio_formats = list(audio_seen.values())[:8]
 
                     normalized_title = normalize_media_title(
                         info.get("title", "Unknown"), url=url, metadata=info
@@ -1066,6 +1001,7 @@ class VideoDownloader:
                         thumbnail=page_thumbnail or info.get("thumbnail", ""),
                         url=url,
                         formats=unique_formats,
+                        audio_formats=unique_audio_formats,
                         description=info.get("description", "")[:300],
                         webpage_url=info.get("webpage_url", url),
                         video_id=str(info.get("id", f"vid_{int(time.time())}")),
@@ -1074,23 +1010,8 @@ class VideoDownloader:
                     )
                     return v_info, None
             except Exception as e:
-                # Keep the full traceback: Bilibili extractor/API regressions often
-                # surface as a bare NoneType error without the failing frame.
-                logger.exception("Metadata acquisition failure for %s", url)
-                message = str(e) or type(e).__name__
-                if "sign in to confirm" in message.lower() or "not a bot" in message.lower():
-                    message += (
-                        "\nYouTube rejected the request. Check that the selected cookies.txt contains fresh YouTube + Google login cookies, "
-                        "and that Deno or Node.js is installed for YouTube player challenge solving. "
-                        "Cookies cannot override an IP-level block or account verification challenge."
-                    )
-                if "bilibili.com" in (urlparse(url).hostname or "").lower() and "NoneType" in message:
-                    message += (
-                        "\nBilibili metadata extraction failed inside yt-dlp. "
-                        "The full traceback is in bot.log; confirm yt-dlp is updated and "
-                        "that the share URL opens publicly in a browser."
-                    )
-                return None, message
+                logger.error(f"Metadata acquisition failure for {url}: {e}")
+                return None, str(e)
 
         return await asyncio.to_thread(_extract)
 
@@ -1099,12 +1020,12 @@ class VideoDownloader:
         url: str,
         quality: str = "best",
         format_id: str = None,
+        audio_format_id: str = None,
         preferred_lang: str = "auto",
         progress_hook=None,
         record_duration: int = None,
     ) -> DownloadResult:
         """Download remote video via yt-dlp or an accessible Telegram post."""
-        url = self._resolve_bilibili_short_url(url)
         tg_link = parse_telegram_message_url(url)
         if tg_link:
             try:
@@ -1153,7 +1074,9 @@ class VideoDownloader:
                         }]
                 elif format_id:
                     if ffmpeg_available:
-                        if (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+                        if audio_format_id:
+                            opts["format"] = f"{format_id}+{audio_format_id}/{format_id}"
+                        elif (urlparse(url).hostname or "").lower().endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
                             # YouTube format IDs may be video-only, audio-only, or already muxed.
                             # Try merging first, then the selected stream, then a compatible fallback.
                             opts["format"] = f"{format_id}+bestaudio{audio_selector}/{format_id}/best"
@@ -1261,8 +1184,8 @@ class VideoDownloader:
                 logger.error(f"yt-dlp download failed: {e}")
                 return DownloadResult(success=False, error=str(e))
             except Exception as e:
-                logger.exception("Unhandled yt-dlp download exception for %s", url)
-                return DownloadResult(success=False, error=str(e) or type(e).__name__)
+                logger.error(f"Unhandled yt-dlp exception: {e}")
+                return DownloadResult(success=False, error=str(e))
 
         return await asyncio.to_thread(_download)
 
@@ -1674,7 +1597,7 @@ async def cmd_help(event):
         "`/rec CHANNEL_ID 00:00:10 Title` — Record a channel for the requested duration (admins and paid users).\n"
         "`/stats` — View bot statistics.\n"
         "`/addpaid USER_ID DAYS` — Grant paid access.\n"
-        "`/broadcast MESSAGE` — Send a message to bot users (or reply to a message with /broadcast).\n"
+        "`/broadcast MESSAGE` — Broadcast text, or reply to a post/media and use /broadcast to copy it to users.\n"
         "`/ban USER_ID` — Ban a user.\n"
         "`/unban USER_ID` — Remove a user ban.\n"
         "`/addcookies` — Upload/replace the shared cookies.txt file (admin only).\n\n"
@@ -1776,9 +1699,7 @@ async def receive_cookie_document(event):
         await status.edit(
             "✅ **Cookies saved successfully!**\n\n"
             "File: `cookies.txt`\n"
-            f"Saved path: `{target}`\n"
-            f"File size: `{len(cookie_data)} bytes`\n"
-            "The latest upload is preferred over older platform cookie files.\n"
+            "Next supported download will automatically try these cookies.\n"
             "🔒 Cookie contents were not displayed."
         )
     except Exception as exc:
@@ -1811,27 +1732,81 @@ async def cmd_addpaid(event):
     await event.reply(f"✅ Paid access enabled for `{target}` for {days} days.\nExpires: `{expiry}`", parse_mode="md")
 
 
-@bot.on(events.NewMessage(pattern=r"/broadcast(?:\s+([\s\S]+))?$"))
+@bot.on(events.NewMessage(pattern=r"(?is)^/broadcast(?:@\w+)?(?:\s+([\s\S]+))?\s*$"))
 async def cmd_broadcast(event):
-    if not is_admin(event.sender_id):
+    """Admin broadcast: text with /broadcast, or copy a replied-to text/media post."""
+    if not is_admin(int(event.sender_id or 0)):
         return await event.reply("⛔ Admin only.")
-    message = event.pattern_match.group(1)
-    if not message and event.is_reply:
-        replied = await event.get_reply_message()
-        message = replied.message or ""
-    if not message:
-        return await event.reply("Reply to a message or use /broadcast Your message")
-    ids = db.all_user_ids()
+
+    message_text = (event.pattern_match.group(1) or "").strip()
+    replied = await event.get_reply_message() if event.is_reply else None
+
+    if not message_text and replied is None:
+        return await event.reply(
+            "Usage:\n"
+            "• `/broadcast Your message`\n"
+            "• Reply to a text/photo/video/document, then send `/broadcast`",
+            parse_mode="md",
+        )
+
+    ids = sorted(set(db.all_user_ids()))
+    if not ids:
+        return await event.reply(
+            "⚠️ No registered users found yet. Users must open the bot and send /start first."
+        )
+
+    mode = "Copied replied message/media" if replied is not None and not message_text else "Text message"
+    status = await event.reply(
+        f"📣 **Broadcast started**\nRecipients: `{len(ids)}`\nMode: {mode}",
+        parse_mode="md",
+    )
     sent = failed = 0
-    status = await event.reply(f"📣 Broadcasting to {len(ids)} users...")
-    for uid in ids:
+
+    for index, uid in enumerate(ids, 1):
         try:
-            await bot.send_message(uid, message)
+            if replied is not None and not message_text:
+                # Copy the post without exposing the admin as the forward source.
+                # This preserves media, captions and Telegram formatting.
+                await bot.forward_messages(entity=uid, messages=replied, drop_author=True)
+            else:
+                await bot.send_message(uid, message_text, parse_mode=None)
             sent += 1
-        except Exception:
-            failed += 1
-        await asyncio.sleep(0.05)
-    await status.edit(f"✅ Broadcast complete. Sent: {sent} | Failed: {failed}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            wait_seconds = getattr(exc, "seconds", None)
+            if wait_seconds is not None:
+                try:
+                    await asyncio.sleep(min(max(float(wait_seconds), 1), 300))
+                    if replied is not None and not message_text:
+                        await bot.forward_messages(entity=uid, messages=replied, drop_author=True)
+                    else:
+                        await bot.send_message(uid, message_text, parse_mode=None)
+                    sent += 1
+                except Exception:
+                    failed += 1
+            else:
+                failed += 1
+
+        if index % 25 == 0 or index == len(ids):
+            try:
+                await status.edit(
+                    f"📣 **Broadcasting...**\n"
+                    f"Progress: `{index}/{len(ids)}`\n"
+                    f"✅ Sent: `{sent}` | ❌ Failed: `{failed}`",
+                    parse_mode="md",
+                )
+            except Exception:
+                pass
+        await asyncio.sleep(0.08)
+
+    await status.edit(
+        f"✅ **Broadcast completed**\n"
+        f"👥 Total users: `{len(ids)}`\n"
+        f"✅ Sent: `{sent}`\n"
+        f"❌ Failed: `{failed}`",
+        parse_mode="md",
+    )
 
 
 @bot.on(events.NewMessage(pattern=r"(?i)^/setting(?:@\w+)?$"))
@@ -2910,6 +2885,18 @@ async def batch_quality_selected(event):
 async def handle_url(event):
     if not await check_user(event):
         return
+    rename_pending = getattr(bot, "_rename_pending", {})
+    if event.sender_id in rename_pending:
+        target_id = rename_pending.pop(event.sender_id)
+        pending_rename = getattr(bot, "_pending_urls", {}).get(target_id)
+        if pending_rename:
+            new_name = re.sub(r'[\\\\/:*?"<>|]+', "_", (event.raw_text or "").strip()).strip(" .")
+            if new_name:
+                pending_rename["custom_title"] = new_name[:180]
+                await event.reply(f"✅ Filename set to: `{new_name[:180]}`", parse_mode="md")
+            else:
+                await event.reply("❌ Filename cannot be empty.")
+        return
     urls = list(dict.fromkeys(extract_urls(event.raw_text or "")))
     if not urls:
         await event.reply("🔗 Please send one or more HTTP/HTTPS video links.")
@@ -2977,41 +2964,26 @@ async def process_one_url(event, url: str, user_id: int):
         )
         return
 
-    # Generate quick select buttons containing Bitrates
-    buttons = []
-    for fmt in info.formats[:6]:
-        size_label = format_size(fmt["filesize"]) if fmt["filesize"] else "~"
-        bitrate_lbl = f" | {fmt['bitrate']}" if fmt['bitrate'] != "N/A" else ""
-        label = f"\U0001F4F9 {fmt['label']}{bitrate_lbl} ({size_label})"
-        callback_data = f"dl|{fmt['format_id']}|{fmt['height']}"
-        buttons.append([Button.inline(label, data=callback_data.encode())])
-
-    buttons.append([
-        Button.inline("\U0001F3C6 Best Quality", data=b"dl|best|0"),
-        Button.inline("\U0001F3B5 Audio Only", data=b"dl|audio|0"),
-    ])
-    buttons.append([Button.inline("\u274c Cancel", data=b"dl|cancel|0")])
-
+    # Screenshot-style quality selector.
+    available_heights = sorted({int(f["height"]) for f in info.formats if f.get("height")}, reverse=True)
+    preferred_heights = [1080, 720, 480, 360, 240, 144]
+    shown_heights = [h for h in preferred_heights if h in available_heights] or available_heights[:6]
+    buttons = [[Button.inline("✏️ Rename File", data=b"rename|start")]]
+    quality_buttons = []
+    for h in shown_heights:
+        fmt = next((f for f in info.formats if int(f.get("height") or 0) == h), None)
+        size_label = f" ({format_size(fmt['filesize'])})" if fmt and fmt.get("filesize") else ""
+        quality_buttons.append(Button.inline(f"🎬 {h}p{size_label}", data=f"dl|q|{h}".encode()))
+    buttons.extend([quality_buttons[i:i+2] for i in range(0, len(quality_buttons), 2)])
+    buttons.append([Button.inline("🏆 Best Quality", data=b"dl|best|0"), Button.inline("🎵 Audio Only", data=b"dl|audio|0")])
+    buttons.append([Button.inline("❌ Cancel", data=b"dl|cancel|0")])
     duration_lbl = format_duration(info.duration) if info.duration else "N/A"
-    desc_cropped = info.description[:150] + "..." if len(info.description) > 150 else info.description
-
-    # Detailed available formats summary
-    stream_details_text = ""
-    for fmt in info.formats[:5]:
-        size_label = format_size(fmt["filesize"]) if fmt["filesize"] else "N/A"
-        stream_details_text += f"\u2022 **{fmt['label']}**: {fmt['bitrate']} ({fmt['vcodec']}/{fmt['acodec']}) - {size_label}\n"
-
     info_text = (
-        "\U0001F3AC **{title}**\n\n"
-        "\u23f1 **Duration:** {duration}\n"
-        "\U0001F4CB **Summary:** {description}\n\n"
-        "\U0001F4CA **Available Streams:**\n{streams}\n"
-        "\U0001F447 **Choose a resolution to begin downloading:**"
-    ).format(
-        title=info.title,
-        duration=duration_lbl,
-        description=desc_cropped,
-        streams=stream_details_text or "No stream details found."
+        "✅ **Stream Analysis Complete**\\n"
+        f"📌 **Filename:** `{info.title}`\\n"
+        f"⏱ **Duration:** {duration_lbl}\\n"
+        f"🎧 **Audio Tracks:** {len(info.audio_formats)}\\n\\n"
+        "**Step 1: Select video quality below:**"
     )
 
     # Fetch and download actual Hotstar video thumbnail to use as background card
@@ -3050,11 +3022,56 @@ async def process_one_url(event, url: str, user_id: int):
 # Download Processing Callback
 # =========================================
 
+@bot.on(events.CallbackQuery(pattern=rb"rename\|start"))
+async def callback_rename(event):
+    pending = getattr(bot, "_pending_urls", {}).get(event.message_id)
+    if not pending or pending.get("user_id") != event.sender_id:
+        await event.answer("This rename panel is not yours or has expired.", alert=True)
+        return
+    if not hasattr(bot, "_rename_pending"):
+        bot._rename_pending = {}
+    bot._rename_pending[event.sender_id] = event.message_id
+    await event.answer("Send the new filename in this chat.")
+    await event.respond("✏️ **Send your new filename** (without extension):", parse_mode="md")
+
+
+@bot.on(events.CallbackQuery(pattern=rb"back\|quality"))
+async def callback_back_quality(event):
+    pending = getattr(bot, "_pending_urls", {}).get(event.message_id)
+    if not pending or pending.get("user_id") != event.sender_id:
+        await event.answer("Session expired.", alert=True)
+        return
+    info = pending["info"]
+    heights = sorted({int(f["height"]) for f in info.formats if f.get("height")}, reverse=True)
+    preferred = [1080,  720, 480, 360, 240, 144]
+    heights = [h for h in preferred if h in heights] or heights[:6]
+    rows = [[Button.inline("✏️ Rename File", data=b"rename|start")]]
+    btns = [Button.inline(f"🎬 {h}p", data=f"dl|q|{h}".encode()) for h in heights]
+    rows.extend([btns[i:i+2] for i in range(0, len(btns), 2)])
+    rows.append([Button.inline("🏆 Best Quality", data=b"dl|best|0"), Button.inline("🎵 Audio Only", data=b"dl|audio|0")])
+    rows.append([Button.inline("❌ Cancel", data=b"dl|cancel|0")])
+    await event.edit(
+        f"✅ **Stream Analysis Complete**\\n📌 **Filename:** `{info.title}`\\n⏱ **Duration:** {format_duration(info.duration)}\\n🎧 **Audio Tracks:** {len(info.audio_formats)}\\n\\n**Step 1: Select video quality below:**",
+        buttons=rows, parse_mode="md",
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"aud\|(.+)\|(.+)"))
+async def callback_audio_track(event):
+    height = event.pattern_match.group(1).decode()
+    audio_id = event.pattern_match.group(2).decode()
+    await perform_download(event, "q", height, audio_format_id=audio_id)
+
+
 @bot.on(events.CallbackQuery(pattern=rb"dl\|(.+)\|(.+)"))
 async def callback_download(event):
-    user_id = event.sender_id
     format_id = event.pattern_match.group(1).decode()
     height = event.pattern_match.group(2).decode()
+    await perform_download(event, format_id, height)
+
+
+async def perform_download(event, format_id, height, audio_format_id=None):
+    user_id = event.sender_id
 
     if format_id == "cancel":
         await event.edit("\u274c Operation canceled by user.")
@@ -3063,15 +3080,43 @@ async def callback_download(event):
     msg_id = event.message_id
     pending = getattr(bot, "_pending_urls", {}).get(msg_id)
     if not pending:
-        await event.answer("\u26a0 Session has expired. Please send the link again.", alert=True)
+        await event.answer("⚠️ Session has expired. Please send the link again.", alert=True)
+        return
+    if pending["user_id"] != user_id:
+        await event.answer("⚠️ This is not your session download control panel.", alert=True)
+        return
+    if format_id == "cancel":
+        await event.edit("❌ Operation canceled by user.", buttons=None)
         return
 
-    if pending["user_id"] != user_id:
-        await event.answer("\u26a0 This is not your session download control panel.", alert=True)
+    video_info = pending["info"]
+    if format_id == "q" and not audio_format_id and video_info.audio_formats:
+        audio_buttons = []
+        for track in video_info.audio_formats[:8]:
+            label = track["label"][:16]
+            if track.get("abr"):
+                label += f" {track['abr']}k"
+            label += f" ({track.get('ext', 'm4a')})"
+            audio_buttons.append(Button.inline(
+                f"🔊 {label}",
+                data=f"aud|{height}|{track['format_id']}".encode()
+            ))
+        rows = [audio_buttons[i:i+2] for i in range(0, len(audio_buttons), 2)]
+        rows.append([Button.inline("⬅️ Back to Quality", data=b"back|quality")])
+        await event.edit(
+            f"🎬 **Quality:** {height}p\\n**Step 2: Choose Audio Track:**",
+            buttons=rows, parse_mode="md",
+        )
         return
+    if format_id == "q":
+        selected_height = int(height)
+        selected_video = next((f for f in video_info.formats if int(f.get("height") or 0) == selected_height), None)
+        if not selected_video:
+            await event.answer("That quality is unavailable.", alert=True)
+            return
+        format_id = selected_video["format_id"]
 
     url = pending["url"]
-    video_info = pending["info"]
     thumbnail_path = pending.get("thumbnail_path")
 
     register_active_task(user_id)
@@ -3079,6 +3124,10 @@ async def callback_download(event):
     settings = db.get_user_settings(user_id)
 
     quality_label = f"{height}p" if height != "0" else format_id
+    if audio_format_id:
+        selected_audio = next((a for a in video_info.audio_formats if a["format_id"] == audio_format_id), None)
+        if selected_audio:
+            quality_label += f" + {selected_audio['label']}"
     dl_id = db.log_download(
         user_id=user_id,
         username=event.sender.username or str(user_id),
@@ -3140,7 +3189,7 @@ async def callback_download(event):
         elif format_id == "best":
             result = await downloader.download(url, quality="best", preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
         else:
-            result = await downloader.download(url, format_id=format_id, preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
+            result = await downloader.download(url, format_id=format_id, audio_format_id=audio_format_id, preferred_lang=settings["audio_language"], progress_hook=threadsafe_progress_bridge)
 
         if not result.success:
             db.update_download(dl_id, "failed")
@@ -3158,7 +3207,8 @@ async def callback_download(event):
 
         # Dynamic Stylish File Renaming & Formatting logic
         format_ext = settings["format_preference"]
-        stylish_filename = generate_stylish_filename(video_info.title, quality_label, format_ext, url=url)
+        display_title = pending.get("custom_title") or video_info.title
+        stylish_filename = generate_stylish_filename(display_title, quality_label, format_ext, url=url)
         stylish_filepath = os.path.join(downloader.output_dir, stylish_filename)
 
         try:
@@ -3265,4 +3315,3 @@ async def main():
 if __name__ == "__main__":
     with bot:
         bot.loop.run_until_complete(main())
-
