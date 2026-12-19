@@ -834,26 +834,30 @@ class VideoDownloader:
         if self.proxy:
             opts["proxy"] = self.proxy
 
-        # The admin /addcookies upload is saved as the shared cookies.txt file.
-        # Prefer that freshly uploaded file for every supported site so a stale
-        # youtube_cookies.txt/vimeo_cookies.txt cannot silently override it.
-        # Platform-specific files remain fallbacks when no shared upload exists.
-        host = (urlparse(url).hostname or "").lower() if url else ""
-        cookie_names = ["cookies.txt"]
-        if "dailymotion." in host:
-            cookie_names.append("dailymotion_cookies.txt")
-        elif "vimeo.com" in host:
-            cookie_names.append("vimeo_cookies.txt")
-        elif host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-            cookie_names.append("youtube_cookies.txt")
+        # Platform-specific files in the repository are preferred for their site.
+        # The screenshot/repo naming style uses dots (youtube.cookies.txt and
+        # Bilibili.cookies.txt); underscore variants are also accepted. The
+        # /addcookies command remains a universal fallback saved as cookies.txt.
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
+        cookie_names = []
+        if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
+            cookie_names.extend(["youtube.cookies.txt", "youtube_cookies.txt"])
+        elif host.endswith(("bilibili.com", "b23.tv")):
+            cookie_names.extend(["bilibili.cookies.txt", "bilibili_cookies.txt"])
+        elif "dailymotion." in host or host == "dai.ly":
+            cookie_names.extend(["dailymotion.cookies.txt", "dailymotion_cookies.txt"])
+        elif host.endswith("vimeo.com"):
+            cookie_names.extend(["vimeo.cookies.txt", "vimeo_cookies.txt"])
         elif host.endswith(("hotstar.com", "jiohotstar.com")):
             if self.hotstar_cookiefile:
                 cookie_names.append(os.path.basename(self.hotstar_cookiefile))
-            cookie_names.extend(["hotstar_cookies.txt", "hotstar.cookies.txt"])
+            cookie_names.extend(["hotstar.cookies.txt", "hotstar_cookies.txt"])
+
+        # Shared upload and configured cookie paths are fallbacks for all sites.
+        cookie_names.append("cookies.txt")
         if self.cookiefile:
             cookie_names.append(os.path.basename(self.cookiefile))
-        # Keep order while removing duplicate names.
-        cookie_names = list(dict.fromkeys(cookie_names))
+        cookie_names = list(dict.fromkeys(name.lower() for name in cookie_names))
 
         search_dirs = list(dict.fromkeys([
             self.cookies_dir,
@@ -880,8 +884,8 @@ class VideoDownloader:
             if selected_cookie:
                 break
 
-        # Environment paths are a fallback only. Do not override the shared
-        # cookies.txt uploaded through /addcookies with an older environment file.
+        # Environment cookie paths are used only when no matching repository or
+        # shared cookie file was found.
         env_cookie = (os.getenv("YOUTUBE_COOKIEFILE") if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) else None)
         env_cookie = env_cookie or os.getenv("YTDLP_COOKIEFILE")
         if not selected_cookie and env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
