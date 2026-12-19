@@ -43,7 +43,7 @@ def setup_logging(level: str = "INFO", log_file: str = "bot.log"):
 
 DEFAULT_ALLOWED_DOMAINS = [
     "youtube.com", "youtu.be", "youtube-nocookie.com",
-    "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv",
+    "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv", "bili.im",
     "vimeo.com", "hotstar.com", "jiohotstar.com",
     "instagram.com", "drive.google.com", "docs.google.com",
     "gofile.io", "telegram.me", "t.me",
@@ -117,7 +117,7 @@ def get_source_tag(url: str) -> str:
         return "TELEGRAM"
     if host.endswith(("dailymotion.com", "dai.ly")):
         return "DAILYMOTION"
-    if host.endswith(("bilibili.com", "b23.tv")):
+    if host.endswith(("bilibili.com", "b23.tv", "bili.im")):
         return "BILIBILI"
     if host.endswith("vimeo.com"):
         return "VIMEO"
@@ -814,6 +814,32 @@ class VideoDownloader:
         ensure_dir(self.output_dir)
         self.telegram_client = None
 
+    @staticmethod
+    def _resolve_bilibili_short_url(url: str) -> str:
+        """Resolve bili.im/b23.tv redirects before yt-dlp metadata extraction."""
+        host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
+        if host not in {"bili.im", "b23.tv"}:
+            return url
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"},
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                final_url = response.geturl()
+                body = response.read(512 * 1024).decode("utf-8", errors="replace")
+            final_host = (urlparse(final_url).hostname or "").lower()
+            if final_host.endswith("bilibili.com"):
+                return final_url
+            # Some shorteners return a landing page instead of an HTTP redirect.
+            match = re.search(r'https?://(?:www\.)?bilibili\.com/(?:video|bangumi/play)/[^\s\"\'<>]+', body, re.I)
+            if match:
+                return unescape(match.group(0)).rstrip("),.;")
+            return final_url if final_host.endswith(("b23.tv", "bili.im")) else url
+        except Exception as exc:
+            logger.warning("Could not resolve Bilibili short URL %s: %s", url, exc)
+            return url
+
     def _get_base_opts(self, url: str = None) -> dict:
         opts = {
             "quiet": True,
@@ -834,16 +860,15 @@ class VideoDownloader:
         if self.proxy:
             opts["proxy"] = self.proxy
 
-        # Platform-specific files in the repository are preferred for their site.
-        # The screenshot/repo naming style uses dots (youtube.cookies.txt and
-        # Bilibili.cookies.txt); underscore variants are also accepted. The
-        # /addcookies command remains a universal fallback saved as cookies.txt.
+        # Prefer the matching platform cookie export first, then shared cookies.txt.
+        # Filenames are matched case-insensitively, including the exact names used
+        # in the user's GitHub folder: youtube.cookies.txt and Bilibili.cookies.txt.
         host = (urlparse(url).hostname or "").lower().removeprefix("www.") if url else ""
         cookie_names = []
         if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")):
-            cookie_names.extend(["youtube.cookies.txt", "youtube_cookies.txt"])
-        elif host.endswith(("bilibili.com", "b23.tv")):
-            cookie_names.extend(["bilibili.cookies.txt", "bilibili_cookies.txt"])
+            cookie_names.extend(["youtube.cookies.txt", "youtube_cookies.txt", "youtube.txt"])
+        elif host.endswith(("bilibili.com", "b23.tv", "bili.im")):
+            cookie_names.extend(["bilibili.cookies.txt", "Bilibili.cookies.txt", "bilibili_cookies.txt", "bilibili.txt"])
         elif "dailymotion." in host or host == "dai.ly":
             cookie_names.extend(["dailymotion.cookies.txt", "dailymotion_cookies.txt"])
         elif host.endswith("vimeo.com"):
@@ -852,12 +877,12 @@ class VideoDownloader:
             if self.hotstar_cookiefile:
                 cookie_names.append(os.path.basename(self.hotstar_cookiefile))
             cookie_names.extend(["hotstar.cookies.txt", "hotstar_cookies.txt"])
-
-        # Shared upload and configured cookie paths are fallbacks for all sites.
+        # Shared cookie file is a fallback, not a higher-priority override.
         cookie_names.append("cookies.txt")
         if self.cookiefile:
             cookie_names.append(os.path.basename(self.cookiefile))
-        cookie_names = list(dict.fromkeys(name.lower() for name in cookie_names))
+        # Keep order while removing duplicate names.
+        cookie_names = list(dict.fromkeys(cookie_names))
 
         search_dirs = list(dict.fromkeys([
             self.cookies_dir,
@@ -884,8 +909,8 @@ class VideoDownloader:
             if selected_cookie:
                 break
 
-        # Environment cookie paths are used only when no matching repository or
-        # shared cookie file was found.
+        # Environment paths are a fallback only. Do not override the shared
+        # cookies.txt uploaded through /addcookies with an older environment file.
         env_cookie = (os.getenv("YOUTUBE_COOKIEFILE") if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) else None)
         env_cookie = env_cookie or os.getenv("YTDLP_COOKIEFILE")
         if not selected_cookie and env_cookie and os.path.isfile(os.path.expanduser(env_cookie)):
@@ -911,6 +936,7 @@ class VideoDownloader:
 
     async def get_info(self, url: str) -> Tuple[Optional[VideoInfo], Optional[str]]:
         """Fetch metadata, returning a tuple of (VideoInfo, OptionalErrorString)."""
+        url = self._resolve_bilibili_short_url(url)
         tg_link = parse_telegram_message_url(url)
         if tg_link:
             if not self.telegram_client:
@@ -951,9 +977,15 @@ class VideoDownloader:
                         return None, "Extraction returned empty content info."
 
                     formats = []
-                    for f in info.get("formats", []):
+                    raw_formats = info.get("formats") or []
+                    for f in raw_formats:
+                        # Some extractors return empty/null format entries; ignore them
+                        # rather than crashing metadata selection for the whole video.
+                        if not isinstance(f, dict):
+                            continue
                         height = f.get("height")
-                        if height and f.get("vcodec") != "none":
+                        format_id_value = f.get("format_id")
+                        if height and format_id_value and f.get("vcodec") != "none":
                             label = f"{height}p"
                             
                             # Parse bitrates
@@ -963,7 +995,7 @@ class VideoDownloader:
                             bitrate_str = f"~{int(tbr)}kbps" if tbr else "N/A"
 
                             formats.append({
-                                "format_id": f["format_id"],
+                                "format_id": format_id_value,
                                 "label": label,
                                 "height": height,
                                 "ext": f.get("ext", "mp4"),
@@ -1014,6 +1046,7 @@ class VideoDownloader:
         record_duration: int = None,
     ) -> DownloadResult:
         """Download remote video via yt-dlp or an accessible Telegram post."""
+        url = self._resolve_bilibili_short_url(url)
         tg_link = parse_telegram_message_url(url)
         if tg_link:
             try:
