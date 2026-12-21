@@ -1585,6 +1585,7 @@ async def cmd_help(event):
         "`/stop` — Stop your active download, upload, or batch queue.\n"
         "`/batch PLAYLIST_URL` — Download an authorized playlist one video at a time.\n"
         "`/record URL 00:00:10 Title` — Save a segment from a video URL.\n"
+        "`/link URL` — Open the quality menu and download using saved cookies.txt.\n"
         "`/rec CHANNEL_ID DURATION TITLE` — Record a clip (admins and paid users).\n\n"
         "**HOW TO DOWNLOAD**\n"
         "1. Send a supported video link.\n"
@@ -2290,10 +2291,19 @@ async def admin_record_playlist_video(event):
             # requested wall-clock duration; yt-dlp download_ranges is VOD-only.
             safe_stem = re.sub(r"[^A-Za-z0-9._-]+", ".", title).strip("._")[:100] or f"channel_{playlist_id}"
             target_path = os.path.join(downloader.output_dir, f"{safe_stem}.{int(time.time())}.mp4")
-            ffmpeg_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+            ffmpeg_cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-rw_timeout", "15000000",
+                "-reconnect", "1", "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+            ]
             if channel_headers:
-                ffmpeg_cmd += ["-headers", channel_headers + "\r\n"]
-            ffmpeg_cmd += ["-i", playlist_url, "-t", str(seconds), "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", target_path]
+                ffmpeg_cmd += ["-headers", channel_headers.rstrip("\r\n") + "\r\n"]
+            ffmpeg_cmd += [
+                "-i", playlist_url, "-t", str(seconds),
+                "-map", "0:v:0?", "-map", "0:a:0?",
+                "-c", "copy", "-movflags", "+faststart", target_path,
+            ]
             await status.edit(f"🔴 **Recording live channel...**\n📺 `{channel_title}`\n⏱ `{duration_text}`", parse_mode="md")
             proc = await asyncio.create_subprocess_exec(*ffmpeg_cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
             try:
@@ -2425,6 +2435,35 @@ async def admin_record_playlist_video(event):
             cleanup_file(thumb_path)
         active_downloads[user_id] = max(0, active_downloads.get(user_id, 1) - 1)
         unregister_active_task(user_id)
+
+
+# =========================================
+# Explicit /link URL command
+# =========================================
+
+@bot.on(events.NewMessage(pattern=r"(?is)^/link(?:@\w+)?\s+(https?://\S+)\s*$"))
+async def cmd_link(event):
+    """Download a supplied URL through the normal quality menu and saved cookies.txt."""
+    if not await check_user(event):
+        return
+    url = event.pattern_match.group(1).strip().rstrip(".,)")
+    if not is_valid_url(url, bot_config.get("allowed_domains", [])):
+        await event.reply("❌ Please provide a valid public HTTP/HTTPS URL.")
+        return
+    user_id = int(event.sender_id)
+    if active_downloads.get(user_id, 0) >= MAX_CONCURRENT:
+        await event.reply(f"⏳ Your active-session limit is {MAX_CONCURRENT}. Please wait.")
+        return
+    if not has_unlimited_access(user_id):
+        allowed, remaining = db.reserve_daily_tasks(user_id, 1, FREE_DAILY_TASKS)
+        if not allowed:
+            await event.reply(
+                "🔒 **You haven't subscribed yet.**\n\n"
+                "Your 2 free tasks for today are used. Check /plan and contact the owner to get a subscription.",
+                parse_mode="md",
+            )
+            return
+    await process_one_url(event, url, user_id)
 
 
 # =========================================
