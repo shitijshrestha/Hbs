@@ -21,7 +21,7 @@ bot:
   free_daily_tasks: 2
   admin_ids:
     - 6403142441
-  max_concurrent_downloads: 3
+  max_concurrent_downloads: 20
   allowed_domains:
     - "jiohotstar.com"
     - "hotstar.com"
